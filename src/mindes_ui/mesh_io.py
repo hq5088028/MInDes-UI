@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import os
 import threading
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from functools import lru_cache
 
 import vtk
+from defusedxml import ElementTree as DefusedElementTree
+from defusedxml.common import DefusedXmlException
 from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 #: Extensions the application treats as a renderable dataset file.
@@ -393,8 +394,12 @@ def _xdmf_root(path: str):
     if not text:
         return None
     try:
-        return ET.fromstring(text)
-    except ET.ParseError:
+        # defusedxml rejects DTD entities and external references, so a
+        # malicious XDMF cannot trigger entity-expansion or XXE attacks.
+        return DefusedElementTree.fromstring(
+            text, forbid_entities=True, forbid_external=True
+        )
+    except (DefusedElementTree.ParseError, DefusedXmlException):
         return None
 
 
