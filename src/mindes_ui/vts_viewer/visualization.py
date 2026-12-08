@@ -7,6 +7,7 @@ import math
 import vtk
 
 from ..i18n import combo_value, tr
+from ..mesh_io import trim_boundary_layer
 from PySide6.QtCore import Qt
 
 if TYPE_CHECKING:
@@ -36,25 +37,14 @@ class VisualizationMixin(_Base):
         # 禁用渲染事件的自动渲染，手动控制
         self.vtk_widget.GetRenderWindow().SetDesiredUpdateRate(30.0)
         # === 根据 "Show with boundary" 决定是否裁剪 ===
-        grid_to_render = None
+        # 支持结构化网格（.vts / XDMF 的 3DRectMesh）与无索引空间的
+        # 非结构化数据（XDMF 的 Hexahedron 等），后者原样渲染。
+        grid_to_render = self.current_data
+        self._boundary_extract_filter = None
         if not self.show_with_boundary_checkbox.isChecked():
-            # 需要去掉最外层（边界层）
-            dims = [0, 0, 0]
-            self.current_data.GetDimensions(dims)  # [nx, ny, nz]
-            nx, ny, nz = dims[0], dims[1], dims[2]
-            # 安全检查：至少要有 3 层才能裁剪（0,1,2 → 保留 1）
-            if nx >= 3 and ny >= 3 and nz >= 3:
-                self._boundary_extract_filter = vtk.vtkExtractGrid()
-                self._boundary_extract_filter.SetInputData(self.current_data)
-                # VOI: (imin, imax, jmin, jmax, kmin, kmax) —— inclusive
-                self._boundary_extract_filter.SetVOI(1, nx - 2, 1, ny - 2, 1, nz - 2)
-                self._boundary_extract_filter.Update()
-                grid_to_render = self._boundary_extract_filter.GetOutput()
-            else:
-                grid_to_render = self.current_data
-        else:
-            grid_to_render = self.current_data
-            self._boundary_extract_filter = None
+            trimmed = trim_boundary_layer(self.current_data)
+            if trimmed is not None:
+                grid_to_render, self._boundary_extract_filter = trimmed
         # 确保有数据
         if grid_to_render.GetNumberOfPoints() == 0:
             self.playback_status_label.setText(tr("vts.status.no_valid_points"))
