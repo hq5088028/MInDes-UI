@@ -29,11 +29,14 @@ if TYPE_CHECKING:
         QPushButton,
         QScrollArea,
         QSlider,
+        QSpinBox,
         QTabWidget,
         QTableView,
         QWidget,
     )
     from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+
+    from ..mesh_io import DatasetFrame, XdmfTimeSeries
 
 
 class VTSViewerProtocol(Protocol):
@@ -64,6 +67,13 @@ class VTSViewerProtocol(Protocol):
 
     # ── ControlPanelMixin ──
     load_btn: QPushButton
+    load_folder_btn: QPushButton
+    reset_btn: QPushButton
+    auto_update_row: QWidget
+    time_group: QGroupBox
+    time_slider: QSlider
+    time_spin: QSpinBox
+    time_label: QLabel
     bg_color_combo: QComboBox
     playback_group: QGroupBox
     draw_btns: QPushButton
@@ -122,16 +132,18 @@ class VTSViewerProtocol(Protocol):
     # ── VTSDataLoaderMixin ──
     vts_folder: str | None
     vts_prefix: str | None
-    vts_file_list: list[str]
+    frames: list[DatasetFrame]
+    xdmf_series: XdmfTimeSeries | None
     current_file_index: int
     _pending_vts_folder: str | None
     auto_update_timer: QTimer | None
     auto_update_enabled: bool
     sequential_timer: QTimer | None
     is_sequential_playing: bool
-    frame_buffer: queue.Queue[tuple[int, vtk.vtkStructuredGrid]]
+    frame_buffer: queue.Queue[tuple[int, vtk.vtkDataSet]]
     playback_worker: threading.Thread | None
     stop_playback_event: threading.Event
+    _preload_done: bool
     _loaded_or_queued_indices: set[int]
     _loaded_indices_lock: threading.Lock
     field_selection: str | None
@@ -161,7 +173,7 @@ class VTSViewerProtocol(Protocol):
     should_reset_camera_on_load: bool
 
     # ── VisualizationMixin ──
-    current_data: vtk.vtkStructuredGrid | None
+    current_data: vtk.vtkDataSet | None
     surface_mapper: vtk.vtkDataSetMapper
     surface_actor: vtk.vtkActor
     wire_mapper: vtk.vtkDataSetMapper
@@ -178,7 +190,7 @@ class VTSViewerProtocol(Protocol):
     glyph_actor: vtk.vtkActor
     plane: vtk.vtkPlane
     lut: vtk.vtkLookupTable
-    _boundary_extract_filter: vtk.vtkExtractGrid | None
+    _boundary_extract_filter: vtk.vtkAlgorithm | None
     _current_colormap: str | None
     _current_lut_range: tuple[float, float] | None
     _is_surface_render_new: bool
@@ -208,12 +220,16 @@ class VTSViewerProtocol(Protocol):
     on_glyph_color_mode_changed: Callable[..., None]
     toggle_plot_over_line: Callable[..., None]
     _load_vts_interactive: Callable[..., None]
-    _load_vts_from_folder_or_series: Callable[..., None]
-    load_single_vts_file: Callable[..., bool]
+    _load_vts_folder_interactive: Callable[..., None]
+    _load_vts_from_folder_or_series: Callable[..., bool]
+    load_frame_at: Callable[..., bool]
+    load_result_file: Callable[..., bool]
+    on_time_control_changed: Callable[..., None]
+    reset_viewer: Callable[..., None]
     load_vts: Callable[..., None]
     prepare_vts_folder: Callable[..., None]
     activate_pending_vts_load: Callable[..., None]
-    load_vts_from_folder: Callable[..., None]
+    load_vts_from_folder: Callable[..., bool]
     populate_field_combos: Callable[..., None]
     _reset_series_state: Callable[..., None]
     _update_current_state_snapshot: Callable[..., None]

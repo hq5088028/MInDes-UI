@@ -1,11 +1,10 @@
-"""VTS file scanning, loading, and sequential-playback logic (mixin)."""
+"""VTS/XDMF file scanning, loading, and sequential-playback logic (mixin)."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 import os
 import glob
-import vtk
 import time
 import queue
 import threading
@@ -24,6 +23,15 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QTimer
 
 from ..i18n import combo_value, set_combo_value, tr
+from ..mesh_io import (
+    DATA_FILE_EXTENSIONS,
+    DatasetFrame,
+    XdmfTimeSeries,
+    load_frame,
+    open_xdmf_series,
+    read_series_frames,
+    resolve_dataset_path,
+)
 from vtkmodules.vtkCommonCore import vtkAbstractArray
 
 if TYPE_CHECKING:
@@ -39,14 +47,38 @@ class VTSDataLoaderMixin(_Base):
         if not folder or not os.path.isdir(folder):
             return False
 
-        vts_files = glob.glob(os.path.join(folder, "*.vts"))
-        if not vts_files:
+        data_files = self._scan_series_files(folder)
+        if not data_files:
             return False
 
-        for file_path in vts_files:
+        for file_path in data_files:
             if self._extract_series_prefix(os.path.basename(file_path)) is not None:
                 return True
         return False
+
+    @staticmethod
+    def _scan_series_files(folder: str) -> list[str]:
+        """Return every renderable dataset file (``.vts``/``.xdmf``) in a folder.
+
+        Solvers may write both a native ``.vts`` file and an ``.xdmf``
+        descriptor for the same time step.  Only one file per base name is
+        kept (the most recently written one) so a series is never listed twice.
+        """
+        candidates: dict[str, list[str]] = {}
+        for extension in DATA_FILE_EXTENSIONS:
+            for file_path in glob.glob(os.path.join(folder, f"*{extension}")):
+                base_name = os.path.splitext(os.path.basename(file_path))[0].casefold()
+                candidates.setdefault(base_name, []).append(file_path)
+
+        def newest(paths: list[str]) -> str:
+            if len(paths) == 1:
+                return paths[0]
+            try:
+                return max(paths, key=os.path.getmtime)
+            except OSError:
+                return paths[0]
+
+        return [newest(paths) for paths in candidates.values()]
 
     def prepare_vts_folder(self, folder: str) -> None:
         """Store a folder for deferred loading when the VTS tab is opened."""
@@ -66,16 +98,31 @@ class VTSDataLoaderMixin(_Base):
     # =====================================================
     # Public entry
     # =====================================================
-    def load_vts(self, folder_path: str = "") -> None:
-        if folder_path == "":
+    def load_vts(self, path: str = "") -> None:
+        """Load a result file (``.xdmf``/``.h5``/``.vts``) or a result folder."""
+        if path == "":
             self._load_vts_interactive()
+        elif os.path.isdir(path):
+            self._load_vts_from_folder_or_series(path)
         else:
-            self._load_vts_from_folder_or_series(folder_path)
+            self.load_result_file(path)
 
     # =====================================================
     # Interactive load
     # =====================================================
     def _load_vts_interactive(self) -> None:
+        """Let the user pick a single result file (XDMF/HDF5 or VTS)."""
+        start_dir = os.path.dirname(self.frames[0].path) if self.frames else ""
+        file_path, _selected_filter = QFileDialog.getOpenFileName(
+            cast(QWidget, self),
+            tr("vts.dialog.select_file"),
+            start_dir,
+            tr("filter.vts_files"),
+        )
+        if file_path:
+            self.load_result_file(file_path)
+
+    def _load_vts_folder_interactive(self) -> None:
         folder = QFileDialog.getExistingDirectory(
             cast(QWidget, self), tr("vts.dialog.select_folder")
         )
@@ -85,18 +132,18 @@ class VTSDataLoaderMixin(_Base):
     # =====================================================
     # Detect series
     # =====================================================
-    def _load_vts_from_folder_or_series(self, folder: str) -> None:
-        vts_files = glob.glob(os.path.join(folder, "*.vts"))
-        if not vts_files:
+    def _load_vts_from_folder_or_series(self, folder: str) -> bool:
+        data_files = self._scan_series_files(folder)
+        if not data_files:
             QMessageBox.warning(
                 cast(QWidget, self),
                 tr("vts.dialog.no_files.title"),
                 tr("vts.dialog.no_files.body"),
             )
-            return
+            return False
 
         prefixes = set()
-        for f in vts_files:
+        for f in data_files:
             prefix = self._extract_series_prefix(os.path.basename(f))
             if prefix is not None:
                 prefixes.add(prefix)
@@ -107,9 +154,13 @@ class VTSDataLoaderMixin(_Base):
                 tr("vts.dialog.no_series.title"),
                 tr("vts.dialog.no_series.body"),
             )
-            return
+            return False
 
         prefixes = sorted(prefixes)
+
+        # 单一序列时不弹窗，直接加载
+        if len(prefixes) == 1:
+            return self.load_vts_from_folder(folder, prefixes[0])
 
         # Multiple series → dialog
         dialog = QDialog(cast(QWidget, self))
@@ -133,18 +184,22 @@ class VTSDataLoaderMixin(_Base):
         cancel_btn.clicked.connect(dialog.reject)
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.load_vts_from_folder(folder, combo.currentText())
+            return self.load_vts_from_folder(folder, combo.currentText())
+        return False
 
     # =====================================================
-    # Folder load
+    # Folder load (.vts series / XDMF files written per step)
     # =====================================================
-    def load_vts_from_folder(self, folder: str, prefix: str) -> None:
-        pattern = os.path.join(folder, f"{prefix}*.vts")
-        files = glob.glob(pattern)
+    def load_vts_from_folder(self, folder: str, prefix: str) -> bool:
+        files = [
+            path
+            for path in self._scan_series_files(folder)
+            if os.path.basename(path).startswith(prefix)
+        ]
 
         def extract_index(path):
-            name = os.path.basename(path)
-            suffix = name[len(prefix) :].replace(".vts", "")
+            base = os.path.splitext(os.path.basename(path))[0]
+            suffix = base[len(prefix) :]
             digits = "".join(c for c in suffix if c.isdigit())
             return int(digits) if digits else float("inf")
 
@@ -156,45 +211,238 @@ class VTSDataLoaderMixin(_Base):
                 tr("vts.dialog.no_files.title"),
                 tr("vts.dialog.no_matching_files"),
             )
-            return
+            return False
 
         self.vts_folder = folder
         self.vts_prefix = prefix
-        self.vts_file_list = files
+        self.xdmf_series = None
+        self.auto_update_checkbox.setEnabled(True)
+        loaded = self._load_series_frames(self._frames_from_files(files))
+        if loaded:
+            self._pending_vts_folder = None
+        return loaded
+
+    # =====================================================
+    # File load (XDMF temporal collection → whole time series)
+    # =====================================================
+    def load_result_file(self, path: str) -> bool:
+        """Load one result file; a temporal XDMF becomes a full time series."""
+        resolved = resolve_dataset_path(path)
+        if resolved is None:
+            QMessageBox.warning(
+                cast(QWidget, self),
+                tr("vts.dialog.no_files.title"),
+                tr("vts.dialog.no_files.body"),
+            )
+            return False
+
+        if os.path.splitext(resolved)[1].lower() == ".vts":
+            # .vts 以文件夹内的编号序列为单位，与双击文件浏览器的行为一致
+            return self._load_vts_from_folder_or_series(os.path.dirname(resolved))
+
+        # XDMF: a temporal collection is a complete time series in one file
+        series = open_xdmf_series(resolved)
+        if series is not None:
+            return self._load_xdmf_series(series)
+
+        # Single-grid XDMF/other file: no time dimension
+        return self._load_series_frames(
+            [DatasetFrame(resolved)], time_mode=False, auto_update_visible=False
+        )
+
+    def _load_xdmf_series(self, series: XdmfTimeSeries) -> bool:
+        """Show a temporal XDMF file as a time series (frame slider + play)."""
+        self.xdmf_series = series
+        self.vts_folder = None
+        self.vts_prefix = None
+        self.pause_auto_update()
+        self.auto_update_checkbox.blockSignals(True)
+        self.auto_update_checkbox.setChecked(False)
+        self.auto_update_checkbox.blockSignals(False)
+        self.auto_update_checkbox.setEnabled(False)
+        if not self._load_series_frames(list(series.frames), time_mode=True):
+            return False
+        self.playback_status_label.setText(
+            tr("vts.status.loaded", name=os.path.basename(series.path))
+        )
+        return True
+
+    # =====================================================
+    # Reset to the initial (no data) state
+    # =====================================================
+    def reset_viewer(self) -> None:
+        """Return the whole viewer to its initial, nothing-loaded state."""
+        self.stop_sequential_playback()
+        self.pause_auto_update()
+        self.auto_update_checkbox.blockSignals(True)
+        self.auto_update_checkbox.setChecked(False)
+        self.auto_update_checkbox.blockSignals(False)
+        self.auto_update_checkbox.setEnabled(True)
+
+        # Drop data and series state
+        self.frames = []
+        self.current_file_index = -1
+        self.xdmf_series = None
+        self.vts_folder = None
+        self.vts_prefix = None
+        self._pending_vts_folder = None
+        self.current_data = None
+        self._boundary_extract_filter = None
+        self.should_reset_camera_on_load = True
+
+        # Clear selection controls
+        self.file_combo.blockSignals(True)
+        self.file_combo.clear()
+        self.file_combo.blockSignals(False)
+        self.field_combo.blockSignals(True)
+        self.field_combo.clear()
+        self.field_combo.blockSignals(False)
+        self.time_slider.setRange(0, 0)
+        self.time_spin.setRange(0, 0)
+        self.time_label.setText("")
+        self.time_group.setVisible(False)
+        self.auto_update_row.setVisible(True)
+        self.playback_group.setVisible(False)
+        self.plot_line_checkbox.blockSignals(True)
+        self.plot_line_checkbox.setChecked(False)
+        self.plot_line_checkbox.blockSignals(False)
+        self.plot_line_checkbox.setVisible(False)
+        self.display_group.setVisible(False)
+        self._update_playback_ui_enabled(True)
+        self.playback_status_label.setText(tr("vts.status.no_data_loaded"))
+
+        # Reset visualization mode groups
+        self.vis_mode_combo.blockSignals(True)
+        set_combo_value(self.vis_mode_combo, "Surface")
+        self.vis_mode_combo.blockSignals(False)
+        self.on_vis_mode_changed("Surface")
+        self.current_vis_mode = "Surface"
+
+        # Clear the plot-over-line tab
+        if self.line_widget is not None:
+            self.line_widget.Off()
+            self.line_widget = None
+        self.active_line_data = None
+        self._line_styles = {}
+        self.plot_line_p1 = None
+        self.plot_line_p2 = None
+        self.plot_figure.clear()
+        self.plot_canvas.draw_idle()
+        self.line_table_view.setModel(None)
+        self.tab_widget.setTabEnabled(1, False)
+        self.tab_widget.setCurrentIndex(0)
+
+        # Clear the 3D scene
+        if self.orientation_marker is not None:
+            self.orientation_marker.Off()
+            self.orientation_marker = None
+        self._cube_axes_actor = None
+        self._scalar_bar_actor = None
+        self.renderer.RemoveAllViewProps()
+        self.renderer.ResetCamera()
+        self.vtk_widget.GetRenderWindow().Render()
+
+    @staticmethod
+    def _frames_from_files(files: list[str]) -> list[DatasetFrame]:
+        frames: list[DatasetFrame] = []
+        for path in files:
+            frames.extend(read_series_frames(path))
+        return frames
+
+    def _load_series_frames(
+        self,
+        frames: list[DatasetFrame],
+        time_mode: bool = False,
+        auto_update_visible: bool = True,
+    ) -> bool:
+        if not frames:
+            return False
+        self.frames = frames
         self.current_file_index = 0
 
-        if not self.load_single_vts_file(files[0]):
-            return
+        if not self.load_frame_at(0):
+            return False
 
         self._reset_series_state()
+        self.auto_update_row.setVisible(auto_update_visible and not time_mode)
+        self.time_group.setVisible(True)
+        self._update_time_controls()
 
         self.playback_group.setVisible(True)
         self.plot_line_checkbox.setVisible(True)
         self.display_group.setVisible(True)
         self._update_file_combo()
         self._update_playback_ui_enabled(True)
-        self._pending_vts_folder = None
+        # Render immediately: without this the view keeps the previous
+        # camera/actor state until the user presses "Draw".
+        self.update_visualization()
+        return True
 
     # =====================================================
-    # Single file load
+    # Frame / time series navigation (slider + spin box)
     # =====================================================
-    def load_single_vts_file(self, file_path: str):
+    def _update_time_controls(self) -> None:
+        count = len(self.frames)
+        if count <= 0:
+            self.time_slider.setRange(0, 0)
+            self.time_spin.setRange(0, 0)
+            self.time_label.setText("")
+            return
+        index = min(max(self.current_file_index, 0), count - 1)
+        self.time_slider.blockSignals(True)
+        self.time_spin.blockSignals(True)
+        self.time_slider.setRange(0, count - 1)
+        self.time_spin.setRange(0, count - 1)
+        self.time_slider.setValue(index)
+        self.time_spin.setValue(index)
+        self.time_slider.blockSignals(False)
+        self.time_spin.blockSignals(False)
+
+        text = tr("vts.time_frame", index=index + 1, count=count)
+        frame = self.frames[index]
+        if frame.time_value is not None:
+            text = f"{text} · {tr('vts.time_value', value=f'{frame.time_value:g}')}"
+        self.time_label.setText(text)
+
+    def on_time_control_changed(self, value: int) -> None:
+        """Slider/spin box moved: jump to that frame."""
+        if self.is_sequential_playing:
+            return
+        if value == self.current_file_index and self.current_data is not None:
+            return
+        self._goto_frame(int(value))
+
+    def _goto_frame(self, index: int) -> None:
+        if not self.frames or not 0 <= index < len(self.frames):
+            return
+        if not self.load_frame_at(index):
+            return
+        self.current_file_index = index
+        self._update_time_controls()
+        self.update_visualization()
+        self.refresh_plot_over_line_for_current_data()
+        self.update_playback_status()
+
+    # =====================================================
+    # Single frame load
+    # =====================================================
+    def load_frame_at(self, index: int) -> bool:
+        """Load ``self.frames[index]`` into ``self.current_data``."""
+        if not 0 <= index < len(self.frames):
+            return False
+        frame = self.frames[index]
         try:
-            reader = vtk.vtkXMLStructuredGridReader()
-            reader.SetFileName(file_path)
-            reader.Update()
-
-            output = reader.GetOutput()
-            if not output or output.GetNumberOfPoints() == 0:
+            data = load_frame(frame)
+            if data is None or data.GetNumberOfPoints() == 0:
                 self.playback_status_label.setText(tr("vts.status.empty"))
                 self.current_data = None
                 return False
 
-            self.current_data = output
+            self.current_data = data
             self.populate_field_combos()
 
             self.playback_status_label.setText(
-                tr("vts.status.loaded", name=os.path.basename(file_path))
+                tr("vts.status.loaded", name=os.path.basename(frame.path))
             )
 
             self._update_current_state_snapshot()
@@ -216,23 +464,27 @@ class VTSDataLoaderMixin(_Base):
     # Playback UI helpers
     # =====================================================
     def on_file_combo_changed(self, index: int):
-        if 0 <= index < len(self.vts_file_list):
+        if 0 <= index < len(self.frames):
             self.current_file_index = index
-            self.load_single_vts_file(self.vts_file_list[index])
+            if self.load_frame_at(index):
+                self.update_visualization()
+            self._update_time_controls()
             self.update_playback_status()
 
     def refresh_file_list(self):
         if not self.vts_folder or not self.vts_prefix:
             return
-        import glob
-        import os
 
-        pattern = os.path.join(self.vts_folder, f"{self.vts_prefix}*.vts")
-        current_files = glob.glob(pattern)
+        current_files = [
+            path
+            for path in self._scan_series_files(self.vts_folder)
+            if os.path.basename(path).startswith(self.vts_prefix)
+        ]
         if not current_files:
             # 如果没有文件了，清空列表
-            self.vts_file_list = []
+            self.frames = []
             self._update_file_combo()
+            self._update_time_controls()
             self.playback_status_label.setText(tr("vts.status.no_files"))
             return
 
@@ -240,52 +492,44 @@ class VTSDataLoaderMixin(_Base):
         def extract_number(f):
             if self.vts_prefix is None:
                 return -1
-            base = os.path.basename(f)
-            num_str = base[len(self.vts_prefix) :].split(".")[0]
+            base = os.path.splitext(os.path.basename(f))[0]
+            num_str = base[len(self.vts_prefix) :]
             digits = "".join(filter(str.isdigit, num_str))
             return int(digits) if digits else -1
 
         current_files.sort(key=extract_number)
-        # 记住当前选中的文件名（如果有效）
-        current_selected_name = None
-        if 0 <= self.current_file_index < len(self.vts_file_list):
-            current_selected_name = os.path.basename(
-                self.vts_file_list[self.current_file_index]
-            )
-        # 更新内部文件列表
-        self.vts_file_list = current_files
+        # 记住当前选中的帧（如果有效）
+        current_label = None
+        if 0 <= self.current_file_index < len(self.frames):
+            current_label = self.frames[self.current_file_index].label
+
+        # 更新内部帧列表
+        self.frames = self._frames_from_files(current_files)
+        labels = [frame.label for frame in self.frames]
+
         # 更新下拉框内容（但不触发 on_file_combo_changed）
         self.file_combo.blockSignals(True)
         self.file_combo.clear()
-        self.file_combo.addItems([os.path.basename(f) for f in self.vts_file_list])
+        self.file_combo.addItems(labels)
         # 尝试恢复原选中项
-        new_index = -1
-        if current_selected_name:
-            try:
-                new_index = [os.path.basename(f) for f in self.vts_file_list].index(
-                    current_selected_name
-                )
-            except ValueError:
-                new_index = -1  # 未找到
+        new_index = labels.index(current_label) if current_label in labels else -1
+        if new_index < 0 and self.frames:
+            if 0 <= self.current_file_index < len(self.frames):
+                new_index = self.current_file_index
+            else:
+                new_index = 0
         if new_index >= 0:
             self.file_combo.setCurrentIndex(new_index)
-        else:
-            if self.vts_file_list:
-                # 可选：保持原 index（如果还在范围内），否则设为 0
-                if self.current_file_index < len(self.vts_file_list):
-                    self.file_combo.setCurrentIndex(self.current_file_index)
-                else:
-                    self.file_combo.setCurrentIndex(0)
-            # 否则 combo 为空
         self.file_combo.blockSignals(False)
+        self._update_time_controls()
         # 可选：更新状态提示
         self.playback_status_label.setText(tr("vts.status.refreshed"))
 
     def _update_file_combo(self):
         self.file_combo.blockSignals(True)
         self.file_combo.clear()
-        self.file_combo.addItems([os.path.basename(f) for f in self.vts_file_list])
-        if 0 <= self.current_file_index < len(self.vts_file_list):
+        self.file_combo.addItems([frame.label for frame in self.frames])
+        if 0 <= self.current_file_index < len(self.frames):
             self.file_combo.setCurrentIndex(self.current_file_index)
         self.file_combo.blockSignals(False)
 
@@ -294,31 +538,37 @@ class VTSDataLoaderMixin(_Base):
     # =====================================================
 
     def start_sequential_playback(self):
-        if not self.vts_file_list or self.is_sequential_playing:
+        if self.xdmf_series is not None:
+            self._start_time_series_playback()
+            return
+        if not self.frames or self.is_sequential_playing:
             return
         self._disable_all_interactive_controls(True)
         self.play_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.is_sequential_playing = True
         # 重置状态
-        if self.current_file_index >= len(self.vts_file_list) - 1:
+        if self.current_file_index >= len(self.frames) - 1:
             self.current_file_index = 0
-        self.stop_playback_event.clear()
+        # 每个播放会话使用独立的事件对象，避免与尚未退出的旧线程冲突
+        self.stop_playback_event = threading.Event()
+        self._preload_done = False
         while not self.frame_buffer.empty():
             self.frame_buffer.get()  # 清空旧缓冲
         with self._loaded_indices_lock:
             self._loaded_or_queued_indices.clear()
         # 加载第一帧（同步，确保开始）
 
-        if not self.load_single_vts_file(self.vts_file_list[self.current_file_index]):
+        if not self.load_frame_at(self.current_file_index):
             self.stop_sequential_playback()
             return
         self.file_combo.setCurrentIndex(self.current_file_index)
+        self._update_time_controls()
         self.update_visualization()
-        # 启动后台预加载（从第 1 帧开始，因为第 0 帧已加载）
+        # 启动后台预加载（从当前帧的下一帧开始）
         self.playback_worker = threading.Thread(
             target=self._preload_frames_worker,
-            args=(self.current_file_index,),
+            args=(self.current_file_index + 1, self.stop_playback_event),
             daemon=True,
         )
         self.playback_worker.start()
@@ -327,6 +577,8 @@ class VTSDataLoaderMixin(_Base):
 
     def stop_sequential_playback(self):
         self.is_sequential_playing = False
+        if self.sequential_timer is not None:
+            self.sequential_timer.stop()
         self.stop_playback_event.set()  # 通知线程退出
         # 清空缓冲区
         while not self.frame_buffer.empty():
@@ -334,7 +586,39 @@ class VTSDataLoaderMixin(_Base):
         self._disable_all_interactive_controls(False)
         self.play_button.setEnabled(True)
         self.stop_button.setEnabled(False)
+        self._update_time_controls()
         self.refresh_plot_over_line_for_current_data()
+
+    def _start_time_series_playback(self):
+        """Play a temporal XDMF series frame by frame (in-memory stepping)."""
+        if not self.frames or self.is_sequential_playing:
+            return
+        self.is_sequential_playing = True
+        self._disable_all_interactive_controls(True)
+        self.play_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        if self.current_file_index >= len(self.frames) - 1:
+            self._goto_frame(0)
+        if self.sequential_timer is None:
+            self.sequential_timer = QTimer(cast(QWidget, self))
+            self.sequential_timer.timeout.connect(self._advance_time_series)
+        self.sequential_timer.start(self._get_time_frame_delay_ms())
+
+    def _advance_time_series(self):
+        if not self.is_sequential_playing:
+            return
+        next_index = self.current_file_index + 1
+        if next_index >= len(self.frames):
+            self.playback_status_label.setText(
+                tr("vts.status.playing", name=os.path.basename(self.frames[-1].path))
+            )
+            self.stop_sequential_playback()
+            return
+        self._goto_frame(next_index)
+
+    def _get_time_frame_delay_ms(self) -> int:
+        """Delay between time-series frames (10 fps)."""
+        return 100
 
     def _play_next_frame(self):
         if not self.is_sequential_playing:
@@ -342,83 +626,74 @@ class VTSDataLoaderMixin(_Base):
         # 1. 尝试从缓冲区获取已加载的帧
         try:
             index, grid = self.frame_buffer.get_nowait()
-            self.current_file_index = index
-            self.current_data = grid  # 直接使用预加载数据！
-
-            # 2. 更新 UI（文件名、状态等）
-            self.file_combo.blockSignals(True)
-            self.file_combo.setCurrentIndex(index)
-            self.file_combo.blockSignals(False)
-            self.playback_status_label.setText(
-                tr(
-                    "vts.status.playing",
-                    name=os.path.basename(self.vts_file_list[index]),
-                )
-            )
-            # 3. 触发渲染（在 GUI 线程）
-            self.update_visualization()
-            self.refresh_plot_over_line_for_current_data()
-            if self.current_file_index == len(self.vts_file_list) - 1:
+        except queue.Empty:
+            # 缓冲区暂时为空：后台线程仍在读取下一帧，稍后重试即可。
+            # 预加载线程已经结束且缓冲区为空，说明所有帧都已播放完毕。
+            if self._preload_done:
                 self.stop_sequential_playback()
                 return
-        except queue.Empty:
-            # 缓冲区空：降级为同步加载（不应常发生），这里修改为等待缓冲区
-            # if self.current_file_index >= len(self.vts_file_list):
-            #     self.stop_sequential_playback()
-            #     return
-            # # === 标记当前帧为“已加载” ===
-            # with self._loaded_indices_lock:
-            #     self._loaded_or_queued_indices.add(self.current_file_index)
-            # success = self.load_single_vts_file(self.vts_file_list[self.current_file_index])
-            # if not success:
-            #     self.stop_sequential_playback()
-            #     return
-            # self.file_combo.setCurrentIndex(self.current_file_index)
-            # self.current_file_index += 1
-            # self.update_visualization()
-            import traceback
+            QTimer.singleShot(30, self._play_next_frame)
+            return
 
-            traceback.print_stack()
-        # 4. 安排下一帧（无论是否从缓冲区获取）
-        if self.is_sequential_playing and self.current_file_index < len(
-            self.vts_file_list
-        ):
-            QTimer.singleShot(self._get_frame_delay_ms(), self._play_next_frame)
-        else:
+        self.current_file_index = index
+        self.current_data = grid  # 直接使用预加载数据！
+
+        # 2. 更新 UI（文件名、状态等）
+        self.file_combo.blockSignals(True)
+        self.file_combo.setCurrentIndex(index)
+        self.file_combo.blockSignals(False)
+        self._update_time_controls()
+        self.playback_status_label.setText(
+            tr(
+                "vts.status.playing",
+                name=os.path.basename(self.frames[index].path),
+            )
+        )
+        # 3. 触发渲染（在 GUI 线程）
+        self.update_visualization()
+        self.refresh_plot_over_line_for_current_data()
+        if self.current_file_index == len(self.frames) - 1:
             self.stop_sequential_playback()
+            return
+        # 4. 安排下一帧
+        QTimer.singleShot(self._get_frame_delay_ms(), self._play_next_frame)
 
-    def _preload_frames_worker(self, start_index: int):
-        """后台线程：从 start_index 开始预加载 VTS 文件"""
+    def _preload_frames_worker(self, start_index: int, stop_event: threading.Event):
+        """后台线程：从 start_index 开始预加载结果帧"""
         current_index = start_index
-        while not self.stop_playback_event.is_set() and current_index < len(
-            self.vts_file_list
-        ):
-            # === 关键：检查是否已加载或已入队 ===
-            with self._loaded_indices_lock:
-                if current_index in self._loaded_or_queued_indices:
-                    current_index += 1
-                    continue
-                # 标记为“已入队”，防止其他线程重复加载
-                self._loaded_or_queued_indices.add(current_index)
-            file_path = self.vts_file_list[current_index]
-            # 1. 读取并解析 VTS（不涉及任何 GUI/VTK 渲染对象！）
-            try:
-                reader = vtk.vtkXMLStructuredGridReader()
-                reader.SetFileName(file_path)
-                reader.Update()
-                output = reader.GetOutput()
-                if output and output.GetNumberOfPoints() > 0:
-                    # 2. 将数据放入缓冲区（线程安全）
-                    # 注意：vtkDataObject 不是线程安全的，但只读使用通常 OK
-                    self.frame_buffer.put((current_index, output))
+        try:
+            while not stop_event.is_set() and current_index < len(self.frames):
+                # === 关键：检查是否已加载或已入队 ===
+                with self._loaded_indices_lock:
+                    if current_index in self._loaded_or_queued_indices:
+                        current_index += 1
+                        continue
+                    # 标记为“已入队”，防止其他线程重复加载
+                    self._loaded_or_queued_indices.add(current_index)
+                frame = self.frames[current_index]
+                # 1. 读取并解析当前帧（不涉及任何 GUI/VTK 渲染对象！）
+                try:
+                    output = load_frame(frame)
+                except Exception as e:
+                    print(f"❌ Preload error at index {current_index}: {e}")
+                    output = None
+                if output is not None and output.GetNumberOfPoints() > 0:
+                    # 2. 将数据放入缓冲区（线程安全）。使用超时以便能及时停止。
+                    while not stop_event.is_set():
+                        try:
+                            self.frame_buffer.put((current_index, output), timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
                 else:
-                    print(f"⚠️ Skipped empty frame: {file_path}")
-            except Exception as e:
-                print(f"❌ Preload error at index {current_index}: {e}")
-                pass
-            current_index += 1
-            # 控制预加载速度（避免占满磁盘 I/O）
-            time.sleep(0.001)  # 可选
+                    print(f"⚠️ Skipped empty frame: {frame.label}")
+                current_index += 1
+                # 控制预加载速度（避免占满磁盘 I/O）
+                time.sleep(0.001)  # 可选
+        finally:
+            # 只有当前会话的线程才更新完成标记（旧线程退出时忽略）
+            if self.stop_playback_event is stop_event:
+                self._preload_done = True
 
     # =====================================================
     # Auto update
@@ -456,36 +731,34 @@ class VTSDataLoaderMixin(_Base):
         if not self.vts_folder or not self.vts_prefix:
             return
 
-        old_file_list = list(self.vts_file_list)
+        old_frames = list(self.frames)
         self._save_scroll_position()
         self.refresh_file_list()
         self._restore_scroll_position()
-        if not self.vts_file_list:
+        if not self.frames:
             self.playback_status_label.setText(tr("vts.status.auto_no_files"))
             return
 
-        latest_file = self.vts_file_list[-1]
-        latest_basename = os.path.basename(latest_file)
+        latest_frame = self.frames[-1]
 
-        # 获取当前正在显示的文件名（如果有效）
-        current_displayed_basename = None
+        # 获取当前正在显示的帧标签（如果有效）
+        current_label = None
         if self.current_data is not None and 0 <= self.current_file_index < len(
-            old_file_list
+            old_frames
         ):
-            current_displayed_basename = os.path.basename(
-                old_file_list[self.current_file_index]
-            )
+            current_label = old_frames[self.current_file_index].label
 
-        # 如果最新文件不是当前显示的，则加载它
-        if current_displayed_basename != latest_basename:
+        # 如果最新帧不是当前显示的，则加载它
+        if current_label != latest_frame.label:
             try:
-                success = self.load_single_vts_file(latest_file)
+                success = self.load_frame_at(len(self.frames) - 1)
                 if success:
-                    # 更新当前索引为最新文件
-                    self.current_file_index = len(self.vts_file_list) - 1
+                    # 更新当前索引为最新帧
+                    self.current_file_index = len(self.frames) - 1
                     # 同步下拉框选中状态（虽然 refresh_file_list 可能已设，但确保一致）
                     self.file_combo.blockSignals(True)
                     self.file_combo.setCurrentIndex(self.current_file_index)
+                    self._update_time_controls()
                     self.update_visualization()
                     self.file_combo.blockSignals(False)
                     self.playback_status_label.setText(tr("vts.status.auto_loaded"))
@@ -500,11 +773,13 @@ class VTSDataLoaderMixin(_Base):
     # Helpers
     # =====================================================
     def update_playback_status(self):
-        if self.vts_file_list and 0 <= self.current_file_index < len(
-            self.vts_file_list
-        ):
-            fname = os.path.basename(self.vts_file_list[self.current_file_index])
-            self.playback_status_label.setText(tr("vts.status.loaded", name=fname))
+        if self.frames and 0 <= self.current_file_index < len(self.frames):
+            self.playback_status_label.setText(
+                tr(
+                    "vts.status.loaded",
+                    name=os.path.basename(self.frames[self.current_file_index].path),
+                )
+            )
         else:
             self.playback_status_label.setText(tr("vts.status.no_data"))
 
@@ -555,17 +830,17 @@ class VTSDataLoaderMixin(_Base):
 
     def _extract_series_prefix(self, filename):
         """
-        从文件名（不含路径）中提取系列前缀。
+        从文件名（不含路径）中提取系列前缀，支持 .vts 与 .xdmf。
         示例:
             "scalar_variables_step0.vts"      → "scalar_variables_step"
-            "vec3_variables_step300.vts"     → "vec3_variables_step"
-            "MeshData_step600.vts"           → "MeshData_step"
+            "vec3_variables_step300.xdmf"    → "vec3_variables_step"
+            "MeshData_step600.xdmf"          → "MeshData_step"
             "data123.vts"                    → "data"
-            "test.vts"                       → "test" （无数字则保留原名）
+            "test.xdmf"                      → "test" （无数字则保留原名）
         """
-        if not filename.endswith(".vts"):
+        base, extension = os.path.splitext(filename)
+        if extension.lower() not in DATA_FILE_EXTENSIONS:
             return None
-        base = filename[:-4]  # 移除 .vts
         # 从末尾移除连续数字
         i = len(base) - 1
         while i >= 0 and base[i].isdigit():

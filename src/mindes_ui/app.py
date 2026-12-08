@@ -37,6 +37,7 @@ from PySide6.QtGui import (
     QGuiApplication,
 )
 
+from . import __version__
 from .i18n import (
     LANGUAGE_SPECS,
     active_language,
@@ -45,6 +46,7 @@ from .i18n import (
     set_preferred_language,
     tr,
 )
+from .mesh_io import resolve_dataset_path
 
 
 def resource_path(relative_path: str) -> str:
@@ -58,6 +60,18 @@ def resource_path(relative_path: str) -> str:
         # 正常 Python 运行
         base_path = str(Path(__file__).resolve().parents[2])
     return os.path.join(base_path, relative_path)
+
+
+def app_version() -> str:
+    """Return the installed package version (falls back to the source constant)."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+    except ImportError:  # pragma: no cover - very old Python
+        return __version__
+    try:
+        return version("mindes-ui")
+    except PackageNotFoundError:
+        return __version__
 
 
 def get_app_icon() -> QIcon:
@@ -145,7 +159,7 @@ class AboutDialog(QDialog):
 
         # --- 版本和版权信息（多行居中）---
         info_text = "\n".join(
-            (tr("about.version", version="1.0"), tr("about.copyright_owner"))
+            (tr("about.version", version=app_version()), tr("about.copyright_owner"))
         )
         info_label = QLabel(info_text)
         info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -276,7 +290,7 @@ class MainWindow(QMainWindow):
             self.load_log_statistic_file
         )
         self.file_browser.folderDoubleClicked.connect(self.on_folder_double_clicked)
-        self.file_browser.fileDoubleClicked.connect(self.load_mindes_file)
+        self.file_browser.fileDoubleClicked.connect(self.on_file_double_clicked)
 
         left_layout.addWidget(self.file_browser)
         splitter.addWidget(left_panel)
@@ -323,7 +337,7 @@ class MainWindow(QMainWindow):
         self.file_browser.set_current_path(folder_path)
 
     def handle_open_path(self, selected_path: str):
-        """统一处理 File->Open 选择结果，自动识别文件夹或 .mindes 文件"""
+        """统一处理 File->Open 选择结果，自动识别文件夹或数据文件"""
         if not selected_path:
             return
 
@@ -333,8 +347,11 @@ class MainWindow(QMainWindow):
             self.file_browser.set_current_path(selected_path)
             return
 
-        if os.path.isfile(selected_path) and selected_path.lower().endswith(".mindes"):
-            self.load_mindes_file(selected_path)
+        if os.path.isfile(selected_path) and (
+            selected_path.lower().endswith(".mindes")
+            or resolve_dataset_path(selected_path) is not None
+        ):
+            self.on_file_double_clicked(selected_path)
             return
 
         QMessageBox.warning(
@@ -342,6 +359,30 @@ class MainWindow(QMainWindow):
             tr("dialog.unsupported_path.title"),
             tr("dialog.unsupported_path.body"),
         )
+
+    def on_file_double_clicked(self, file_path: str) -> None:
+        """双击/打开文件：.mindes 进入构建页，结果数据进入查看器。"""
+        if file_path.lower().endswith(".mindes"):
+            self.load_mindes_file(file_path)
+            return
+
+        resolved = resolve_dataset_path(file_path)
+        if resolved is None:
+            return
+        if resolved.lower().endswith(".vts"):
+            # .vts 以文件夹序列为单位加载
+            self.on_load_vts_folder_requested(os.path.dirname(resolved))
+            return
+        # XDMF/HDF5 单文件本身描述完整时间序列
+        self.on_load_result_file_requested(resolved)
+
+    def on_load_result_file_requested(self, file_path: str) -> None:
+        """切换到结果查看器并加载单个结果文件（XDMF 时间序列）。"""
+        self.tab_widget.setCurrentIndex(self.vts_tab_index)
+        if self.vts_viewer is not None:
+            self.vts_viewer.load_result_file(file_path)
+        else:
+            print("vts_viewer is not exist!")
 
     def load_mindes_file(self, file_path: str):
         if file_path.endswith(".mindes"):
