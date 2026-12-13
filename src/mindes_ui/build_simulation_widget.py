@@ -747,6 +747,9 @@ class BuildSimulationWidget(QWidget):
         self.current_highlighter = None  # 当前活跃的高亮器
         self._edit_font_percent = 100
         self._debug_font_percent = 100
+        self._view_scroll_progress = {"edit": 0.0, "debug": 0.0}
+        self._scroll_restore_generation = 0
+        self._pending_scroll_restore_view: str | None = None
 
         # input report 识别
         self.parsed_definitions = None
@@ -1128,6 +1131,38 @@ class BuildSimulationWidget(QWidget):
         self._apply_editor_font_scale()
         self._update_editor_actions()
 
+    def _current_editor_view(self) -> str:
+        return "debug" if self.is_showing_report else "edit"
+
+    def _capture_editor_scroll_progress(self) -> None:
+        view = self._current_editor_view()
+        if self._pending_scroll_restore_view == view:
+            return
+        bar = self.text_edit.verticalScrollBar()
+        maximum = bar.maximum()
+        ratio = bar.value() / maximum if maximum > 0 else 0.0
+        self._view_scroll_progress[view] = max(0.0, min(1.0, ratio))
+
+    def _schedule_editor_scroll_restore(self, view: str) -> None:
+        expected_file = self.current_mindes_file
+        ratio = self._view_scroll_progress[view]
+        self._scroll_restore_generation += 1
+        generation = self._scroll_restore_generation
+        self._pending_scroll_restore_view = view
+
+        def restore() -> None:
+            if generation != self._scroll_restore_generation:
+                return
+            if self.current_mindes_file != expected_file:
+                return
+            if self._current_editor_view() != view:
+                return
+            bar = self.text_edit.verticalScrollBar()
+            bar.setValue(round(max(0.0, min(1.0, ratio)) * bar.maximum()))
+            self._pending_scroll_restore_view = None
+
+        QTimer.singleShot(0, restore)
+
     def set_editor_font_scales(self, edit_percent: int, debug_percent: int):
         self._edit_font_percent = max(20, min(300, int(edit_percent)))
         self._debug_font_percent = max(20, min(300, int(debug_percent)))
@@ -1193,12 +1228,15 @@ class BuildSimulationWidget(QWidget):
         """由主窗口调用：设置当前 .mindes 文件路径和内容"""
         self.current_mindes_file = os.path.abspath(file_path)
         self._project_path = Path(self.current_mindes_file).with_suffix("")
+        self._view_scroll_progress = {"edit": 0.0, "debug": 0.0}
+        self._pending_scroll_restore_view = None
         self.is_showing_report = False
         # 确保使用正确的 .mindes 高亮器
         self.switch_highlighter(False)
         self.text_edit.setPlainText(content)
         self.text_edit.document().setModified(False)
         self._apply_editor_mode()
+        self._schedule_editor_scroll_restore("edit")
         self._set_running_state(
             self.is_running,
             tr("build.status.loaded", name=os.path.basename(file_path)),
@@ -1597,12 +1635,14 @@ class BuildSimulationWidget(QWidget):
             try:
                 with open(report_path, "r", encoding="utf-8") as f:
                     content = f.read()
+                self._capture_editor_scroll_progress()
                 self.is_showing_report = True
                 # 切换高亮器
                 self.switch_highlighter(True)
                 self.text_edit.setPlainText(content)
                 self.text_edit.document().setModified(False)
                 self._apply_editor_mode()
+                self._schedule_editor_scroll_restore("debug")
                 self.update_status(tr("build.status.showing_report"))
             except Exception as e:
                 self.update_status(
@@ -1624,12 +1664,14 @@ class BuildSimulationWidget(QWidget):
         try:
             with open(self.current_mindes_file, "r", encoding="utf-8") as f:
                 content = f.read()
+            self._capture_editor_scroll_progress()
             self.is_showing_report = False
             # 切换高亮器
             self.switch_highlighter(False)
             self.text_edit.setPlainText(content)
             self.text_edit.document().setModified(False)
             self._apply_editor_mode()
+            self._schedule_editor_scroll_restore("edit")
             self.update_status(
                 tr(
                     "build.status.editing",

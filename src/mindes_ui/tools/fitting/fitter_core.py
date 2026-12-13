@@ -85,8 +85,18 @@ def load_csv(path: str) -> pd.DataFrame:
             f"Found columns: {list(df.columns)}"
         )
     df = df.rename(columns={lookup["x1"]: "x1", lookup["x2"]: "x2", lookup["g"]: "G"})
-    df = df[["x1", "x2", "G"]].dropna().reset_index(drop=True)
-    return df
+    return validate_frame(df)
+
+
+def validate_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Validate an already mapped ternary fit table using legacy semantics."""
+    if not {"x1", "x2", "G"}.issubset(df.columns):
+        raise ValueError("Data must contain x1, x2 and G columns.")
+    result = df[["x1", "x2", "G"]].apply(pd.to_numeric, errors="coerce")
+    result = result[np.isfinite(result).all(axis=1)].reset_index(drop=True)
+    if result.empty:
+        raise ValueError("Data must contain at least one finite x1/x2/G row.")
+    return result
 
 
 def fit(

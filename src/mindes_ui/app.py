@@ -145,7 +145,7 @@ class AboutDialog(QDialog):
 
         # --- 版本和版权信息（多行居中）---
         info_text = "\n".join(
-            (tr("about.version", version="1.0"), tr("about.copyright_owner"))
+            (tr("about.version", version="1.3"), tr("about.copyright_owner"))
         )
         info_label = QLabel(info_text)
         info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -442,11 +442,19 @@ class MainWindow(QMainWindow):
         thermo_calc_menu = tools_menu.addMenu(tr("menu.tools.thermo_calc"))
 
         common_tangent_menu = thermo_calc_menu.addMenu(tr("menu.tools.common_tangent"))
+        phase2_comp2_label = "Phase2Comp2"
+        phase2_comp2_action = QAction(phase2_comp2_label, self)
+        phase2_comp2_action.triggered.connect(self.open_common_tangent_phase2_comp2)
+        common_tangent_menu.addAction(phase2_comp2_action)
         phase2_comp3_action = QAction(tr("menu.tools.phase2_comp3"), self)
         phase2_comp3_action.triggered.connect(self.open_common_tangent_phase2_comp3)
         common_tangent_menu.addAction(phase2_comp3_action)
 
         fitting_menu = thermo_calc_menu.addMenu(tr("menu.tools.fitting"))
+        comp2_label = "Comp2"
+        comp2_action = QAction(comp2_label, self)
+        comp2_action.triggered.connect(self.open_fitting_comp2)
+        fitting_menu.addAction(comp2_action)
         comp3_action = QAction(tr("menu.tools.comp3"), self)
         comp3_action.triggered.connect(self.open_fitting_comp3)
         fitting_menu.addAction(comp3_action)
@@ -554,12 +562,23 @@ class MainWindow(QMainWindow):
         about_dialog = AboutDialog(self)  # 实例化 AboutDialog
         about_dialog.exec()  # 显示关于对话框
 
+    def _tool_directory_provider(self) -> Callable[[], str]:
+        """Return a provider so open tool windows follow live navigation."""
+
+        def current_directory() -> str:
+            browser = getattr(self, "file_browser", None)
+            return str(getattr(browser, "current_path", ""))
+
+        return current_directory
+
     def open_csv_plotter(self) -> None:
         """Open the standalone multi-file CSV plotting tool."""
         try:
             from .tools.csv_plotter.csv_plotter_gui import CSVPlotterDialog
 
-            dialog = CSVPlotterDialog(parent=self)
+            dialog = CSVPlotterDialog(
+                parent=self, directory_provider=self._tool_directory_provider()
+            )
             dialog.setWindowIcon(get_app_icon())
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dialog.show()
@@ -579,7 +598,9 @@ class MainWindow(QMainWindow):
         try:
             from .tools.vts_plotter.vts_plotter_gui import VTSPlotterDialog
 
-            dialog = VTSPlotterDialog(parent=self)
+            dialog = VTSPlotterDialog(
+                parent=self, directory_provider=self._tool_directory_provider()
+            )
             dialog.setWindowIcon(get_app_icon())
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dialog.show()
@@ -610,10 +631,53 @@ class MainWindow(QMainWindow):
             )
             return
         try:
-            dlg = CommonTangentDialog(Ga_default, Gb_default, parent=self, n_init=60)
+            dlg = CommonTangentDialog(
+                Ga_default,
+                Gb_default,
+                parent=self,
+                n_init=60,
+                directory_provider=self._tool_directory_provider(),
+            )
             dlg.setWindowIcon(get_app_icon())
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.show()  # 非模态
+            if not hasattr(self, "_tool_windows"):
+                self._tool_windows = []
+            self._tool_windows.append(dlg)
+            dlg.destroyed.connect(partial(self._remove_tool_window, dlg))
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                tr("dialog.launch_error.title"),
+                tr("status.launch_tool_failed", tool="Common Tangent", error=e),
+            )
+
+    def open_common_tangent_phase2_comp2(self) -> None:
+        """Open the binary two-phase common-tangent tool."""
+        try:
+            from .tools.common_tangent.common_tangent_o2_gui import (
+                BinaryCommonTangentDialog,
+                Ga_default,
+                Gb_default,
+            )
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                tr("dialog.import_error.title"),
+                tr("status.import_tool_failed", tool="Common Tangent", error=e),
+            )
+            return
+        try:
+            dlg = BinaryCommonTangentDialog(
+                Ga_default,
+                Gb_default,
+                parent=self,
+                n_init=400,
+                directory_provider=self._tool_directory_provider(),
+            )
+            dlg.setWindowIcon(get_app_icon())
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dlg.show()
             if not hasattr(self, "_tool_windows"):
                 self._tool_windows = []
             self._tool_windows.append(dlg)
@@ -637,7 +701,38 @@ class MainWindow(QMainWindow):
             )
             return
         try:
-            dlg = FitterDialog(parent=self)
+            dlg = FitterDialog(
+                parent=self, directory_provider=self._tool_directory_provider()
+            )
+            dlg.setWindowIcon(get_app_icon())
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dlg.show()
+            if not hasattr(self, "_tool_windows"):
+                self._tool_windows = []
+            self._tool_windows.append(dlg)
+            dlg.destroyed.connect(partial(self._remove_tool_window, dlg))
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                tr("dialog.launch_error.title"),
+                tr("status.launch_tool_failed", tool="Fitting", error=e),
+            )
+
+    def open_fitting_comp2(self) -> None:
+        """Open the binary Gibbs polynomial-fitting tool."""
+        try:
+            from .tools.fitting.gibbs_fitter_o2_gui import BinaryFitterDialog
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                tr("dialog.import_error.title"),
+                tr("status.import_tool_failed", tool="Fitting", error=e),
+            )
+            return
+        try:
+            dlg = BinaryFitterDialog(
+                parent=self, directory_provider=self._tool_directory_provider()
+            )
             dlg.setWindowIcon(get_app_icon())
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.show()

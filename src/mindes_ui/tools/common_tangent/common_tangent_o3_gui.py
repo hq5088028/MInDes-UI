@@ -1,6 +1,6 @@
 # Tools/CommonTangentTools/common_tangent_o3_gui.py
 """
-两相吉布斯自由能公切面: VTK + PySide6 交互 GUI (重构版, 无 PyVista 依赖).
+两相吉布斯自由能公切线: PySide6 + Matplotlib 二维交互 GUI.
 
 三元体系 A-B-C (x1 + x2 + x3 = 1), 两相 alpha 和 beta,
 固定温度下的两个吉布斯自由能曲面 G_alpha(x1,x2), G_beta(x1,x2).
@@ -11,7 +11,7 @@
 
 CSV 文件格式: 三列 x1, x2, G (表头可有可无), 要求 x1>=0, x2>=0, x1+x2<=1.
 
-依赖: PySide6, vtk, numpy, pandas, matplotlib.
+依赖: PySide6, numpy, pandas, matplotlib.
 """
 
 from __future__ import annotations
@@ -50,28 +50,38 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QSpinBox,
     QPushButton,
-    QFileDialog,
     QMessageBox,
     QGroupBox,
     QComboBox,
     QTableWidget,
     QTableWidgetItem,
-    QDialogButtonBox,
-    QListWidget,
-    QListWidgetItem,
-    QFormLayout,
 )
 from PySide6.QtCore import Qt, QTimer
 
-import vtk
-from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
-
 from matplotlib.figure import Figure
+
+from ...file_dialogs import DirectoryProvider, get_open_file_name
+from ..thermo_csv_mapping import MappedThermoCsv, select_thermo_csv_columns
 
 from ...i18n import tr
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt import NavigationToolbar2QT as NavToolbar
 from PySide6.QtGui import QGuiApplication
+
+
+def phase_table_from_mapped(mapped: MappedThermoCsv, label: str = "") -> PhaseTable:
+    """Build a validated phase table from a confirmed CSV column mapping."""
+    components = mapped.component_names
+    compositions = np.column_stack(
+        [
+            pd.to_numeric(mapped.frame[name], errors="coerce").to_numpy(float)
+            for name in components
+        ]
+    )
+    gibbs = pd.to_numeric(
+        mapped.frame[mapped.energy_column], errors="coerce"
+    ).to_numpy(float)
+    return PhaseTable(components, compositions, gibbs, label)
 
 
 # =============================================================
@@ -115,122 +125,11 @@ class PhaseGFunction:
         return cls(_f, label=label, meta=meta)
 
 
-class ColumnMappingDialog(QDialog):
-    def __init__(self, frame, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(tr("tangent.map_title"))
-        self.resize(430, 480)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        layout.addLayout(form)
-        self.g_combo = QComboBox()
-        self.g_combo.addItems([str(value) for value in frame.columns])
-        form.addRow(tr("tangent.gibbs_energy"), self.g_combo)
-        names = [str(value).strip().lower() for value in frame.columns]
-        suggested = next(
-            (
-                index
-                for index, value in enumerate(names)
-                if value in ("g", "gibbs", "gibbs_energy") or value.startswith("fchem")
-            ),
-            len(names) - 1,
-        )
-        self.g_combo.setCurrentIndex(max(0, suggested))
-        layout.addWidget(QLabel(tr("tangent.composition_columns")))
-        self.columns = QListWidget()
-        layout.addWidget(self.columns, 1)
-        for column in frame.columns:
-            item = QListWidgetItem(str(column))
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            numeric = pd.to_numeric(
-                frame[column], errors="coerce"
-            ).notna().sum() >= max(3, len(frame) // 2)
-            item.setCheckState(
-                Qt.CheckState.Checked
-                if numeric and str(column) != self.g_combo.currentText()
-                else Qt.CheckState.Unchecked
-            )
-            self.columns.addItem(item)
-        self.g_combo.currentTextChanged.connect(self._g_changed)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        layout.addWidget(buttons)
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-
-    def _g_changed(self, name):
-        for index in range(self.columns.count()):
-            if self.columns.item(index).text() == name:
-                self.columns.item(index).setCheckState(Qt.CheckState.Unchecked)
-
-    def selected_components(self):
-        return [
-            self.columns.item(index).text()
-            for index in range(self.columns.count())
-            if self.columns.item(index).checkState() == Qt.CheckState.Checked
-        ]
-
-    def _accept(self):
-        selected = self.selected_components()
-        if self.g_combo.currentText() in selected:
-            QMessageBox.warning(
-                self,
-                tr("tangent.column_mapping"),
-                tr("tangent.gibbs_conflict"),
-            )
-            return
-        if len(selected) < 3:
-            QMessageBox.warning(
-                self, tr("tangent.column_mapping"), tr("tangent.select_three")
-            )
-            return
-        self.accept()
-
-
-def _read_csv_frame(path):
-    frame = pd.read_csv(path)
-    try:
-        numeric_headers = all(np.isfinite(float(value)) for value in frame.columns)
-    except (TypeError, ValueError):
-        numeric_headers = False
-    if numeric_headers:
-        frame = pd.read_csv(path, header=None)
-        if frame.shape[1] == 3:
-            frame.columns = ["x1", "x2", "G"]
-        else:
-            frame.columns = [f"column_{index + 1}" for index in range(frame.shape[1])]
-    return frame
-
-
 def load_csv_phase_table(path, parent=None, label=""):
-    try:
-        frame = _read_csv_frame(path)
-    except Exception as exc:
-        raise ValueError(f"Failed to read CSV: {exc}") from exc
-    if frame.shape[1] < 3:
-        raise ValueError(
-            "CSV must contain composition columns and a Gibbs-energy column."
-        )
-    if list(map(str, frame.columns)) == ["x1", "x2", "G"]:
-        x1 = pd.to_numeric(frame["x1"], errors="coerce").to_numpy(float)
-        x2 = pd.to_numeric(frame["x2"], errors="coerce").to_numpy(float)
-        compositions = np.column_stack([x1, x2, 1.0 - x1 - x2])
-        gibbs = pd.to_numeric(frame["G"], errors="coerce").to_numpy(float)
-        return PhaseTable(("x1", "x2", "x3"), compositions, gibbs, label)
-    dialog = ColumnMappingDialog(frame, parent)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
+    mapped = select_thermo_csv_columns(path, "phase_table", parent)
+    if mapped is None:
         return None
-    components = dialog.selected_components()
-    g_column = dialog.g_combo.currentText()
-    compositions = np.column_stack(
-        [
-            pd.to_numeric(frame[value], errors="coerce").to_numpy(float)
-            for value in components
-        ]
-    )
-    gibbs = pd.to_numeric(frame[g_column], errors="coerce").to_numpy(float)
-    return PhaseTable(tuple(components), compositions, gibbs, label)
+    return phase_table_from_mapped(mapped, label)
 
 
 def load_csv_phase(path, label=""):
@@ -288,83 +187,6 @@ def phase_fraction(x_total, tie_segments_xy):
 
 
 # =============================================================
-# VTK 几何构造 (原 PyVista 版本的等价实现)
-# =============================================================
-def _build_surface_vtk(grid, G_values, zscale=1.0):
-    """将 (x1, x2, G) 散点三角剖分, 返回带标量 "G" 的 vtkPolyData."""
-    points = vtk.vtkPoints()
-    for (x, y), z in zip(grid, G_values):
-        points.InsertNextPoint(float(x), float(y), float(z) * zscale)
-
-    # 用 vtkDelaunay2D 做 2D 三角剖分(仅看 x-y)
-    src = vtk.vtkPolyData()
-    src.SetPoints(points)
-    delaunay = vtk.vtkDelaunay2D()
-    delaunay.SetInputData(src)
-    delaunay.Update()
-    surf = delaunay.GetOutput()
-
-    # 把 G 作为标量挂上去 (原 z 坐标已是 G*zscale, 这里标量用未缩放的 G)
-    scalars = vtk.vtkFloatArray()
-    scalars.SetName("G")
-    for g in G_values:
-        scalars.InsertNextValue(float(g))
-    surf.GetPointData().SetScalars(scalars)
-    return surf
-
-
-def _build_tie_lines_vtk(tie_segments_3d, zscale=1.0):
-    if not tie_segments_3d:
-        return None
-    pts = vtk.vtkPoints()
-    lines = vtk.vtkCellArray()
-    for a, b in tie_segments_3d:
-        i0 = pts.InsertNextPoint(float(a[0]), float(a[1]), float(a[2]) * zscale)
-        i1 = pts.InsertNextPoint(float(b[0]), float(b[1]), float(b[2]) * zscale)
-        lines.InsertNextCell(2)
-        lines.InsertCellPoint(i0)
-        lines.InsertCellPoint(i1)
-    pd = vtk.vtkPolyData()
-    pd.SetPoints(pts)
-    pd.SetLines(lines)
-    return pd
-
-
-def _build_mixed_faces_vtk(mixed_faces_3d, zscale=1.0):
-    if not mixed_faces_3d:
-        return None
-    pts = vtk.vtkPoints()
-    tris = vtk.vtkCellArray()
-    for tri in mixed_faces_3d:
-        i = [
-            pts.InsertNextPoint(float(v[0]), float(v[1]), float(v[2]) * zscale)
-            for v in tri
-        ]
-        tris.InsertNextCell(3)
-        for k in i:
-            tris.InsertCellPoint(k)
-    pd = vtk.vtkPolyData()
-    pd.SetPoints(pts)
-    pd.SetPolys(tris)
-    return pd
-
-
-def _make_lut(cmap_name, rng):
-    """粗糙的 colormap: 用 matplotlib 颜色表构造 vtkLookupTable."""
-    import matplotlib.cm as cm
-
-    cmap = cm.get_cmap(cmap_name, 256)
-    lut = vtk.vtkLookupTable()
-    lut.SetNumberOfTableValues(256)
-    lut.SetRange(float(rng[0]), float(rng[1]))
-    for i in range(256):
-        r, g, b, a = cmap(i / 255.0)
-        lut.SetTableValue(i, r, g, b, 1.0)
-    lut.Build()
-    return lut
-
-
-# =============================================================
 # 主对话框
 # =============================================================
 class CommonTangentDialog(QDialog):
@@ -379,8 +201,16 @@ class CommonTangentDialog(QDialog):
         初始网格细度.
     """
 
-    def __init__(self, Ga_func=None, Gb_func=None, parent=None, n_init=60):
+    def __init__(
+        self,
+        Ga_func=None,
+        Gb_func=None,
+        parent=None,
+        n_init=60,
+        directory_provider: DirectoryProvider | None = None,
+    ):
         super().__init__(parent)
+        self.directory_provider = directory_provider
         self.phase_table_a = None
         self.phase_table_b = None
         self.section_a = None
@@ -390,17 +220,16 @@ class CommonTangentDialog(QDialog):
         self.phase_a = self._wrap(Ga_func, "alpha") if Ga_func else None
         self.phase_b = self._wrap(Gb_func, "beta") if Gb_func else None
         self.tangent_result = None
+        self._csv_load_in_progress = False
 
         self.setWindowTitle(tr("tangent.title"))
         self.setWindowFlag(Qt.WindowType.Window, True)  # 允许最大化/最小化按钮
         self._set_adaptive_dialog_size(parent)
-        self._zscale = 1.0  # 3D 显示的 Z 方向压缩比, compute 时重设
         self._closing = False
         self._build_ui(n_init)
         self._pending_initial_compute = (
             self.phase_a is not None and self.phase_b is not None
         )
-        self._vtk_initialized = False
 
     def _set_adaptive_dialog_size(self, parent):
         screen = QGuiApplication.primaryScreen().availableGeometry()
@@ -494,7 +323,7 @@ class CommonTangentDialog(QDialog):
         self._refresh_fixed_rows()
         self._update_dynamic_labels()
 
-    def _apply_section(self):
+    def _apply_section(self, *, compute=True):
         active = tuple(combo.currentText() for combo in self.active_combos)
         if len(set(active)) != 3:
             QMessageBox.warning(
@@ -522,14 +351,15 @@ class CommonTangentDialog(QDialog):
         total = self.section_a.active_total if self.section_a is not None else 1.0
         self.spin_x1.setValue(0.5 * total)
         self.spin_x2.setValue(0.2 * total)
-        self.on_compute()
+        if compute:
+            self.on_compute()
+        else:
+            self.tangent_result = None
+            self.lbl_result.setText(tr("tangent.status.begin"))
+            self._init_2d_empty()
 
     def _update_dynamic_labels(self):
         a, b, c = self.active_components
-        if hasattr(self, "axes"):
-            self.axes.SetXTitle(a)
-            self.axes.SetYTitle(b)
-            self.axes.SetZTitle(tr("tangent.axis.g_scaled"))
         if hasattr(self, "lbl_input_a"):
             self.lbl_input_a.setText(f"{a}:")
             self.lbl_input_b.setText(f"{b}:")
@@ -595,98 +425,14 @@ class CommonTangentDialog(QDialog):
         self.section_group = section_group
         root.addWidget(section_group)
 
-        # -------------------------
-        # 顶部双图区域：固定 1:1 等宽，不再使用 splitter
-        # 这样既满足左右固定等宽，也可显著减少拖动 splitter 时的残影问题
-        # -------------------------
-        self._layout_refresh_timer = QTimer(self)
-        self._layout_refresh_timer.setSingleShot(True)
-        self._layout_refresh_timer.setInterval(60)
-        self._layout_refresh_timer.timeout.connect(self._refresh_views_after_layout)
-
-        self.plots_row = QWidget()
-        self.plots_row.setAutoFillBackground(True)
-        self.plots_row.setStyleSheet("background: white;")
-        plots_lay = QHBoxLayout(self.plots_row)
-        plots_lay.setContentsMargins(0, 0, 0, 0)
-        plots_lay.setSpacing(0)
-        root.addWidget(self.plots_row, stretch=1)
-
-        # ---- 左: VTK 3D 视图 ----
-        self.vtk_holder = QWidget()
-        self.vtk_holder.setAutoFillBackground(True)
-        self.vtk_holder.setStyleSheet("background: white;")
-        vtk_lay = QVBoxLayout(self.vtk_holder)
-        vtk_lay.setContentsMargins(0, 0, 0, 0)
-        vtk_lay.setSpacing(0)
-
-        # 顶部占位栏, 与右侧 matplotlib NavToolbar 等高, 保证两侧作图区对齐
-        self._vtk_top_spacer = QWidget()
-        self._vtk_top_spacer.setFixedHeight(1)
-        self._vtk_top_spacer.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self._vtk_top_spacer.setStyleSheet("background: white;")
-        vtk_lay.addWidget(self._vtk_top_spacer)
-
-        self.vtk_widget = QVTKRenderWindowInteractor(self.vtk_holder)
-        vtk_lay.addWidget(self.vtk_widget, stretch=1)
-
-        self.renderer = vtk.vtkRenderer()
-        self.renderer.SetBackground(1.0, 1.0, 1.0)
-        self.vtk_widget.GetRenderWindow().AddRenderer(self.renderer)
-        self.iren = self.vtk_widget.GetRenderWindow().GetInteractor()
-        style = vtk.vtkInteractorStyleTrackballCamera()
-        self.iren.SetInteractorStyle(style)
-
-        # 坐标轴
-        self.axes = vtk.vtkCubeAxesActor()
-        self.axes.SetCamera(self.renderer.GetActiveCamera())
-        self.axes.SetXTitle("x1")
-        self.axes.SetYTitle("x2")
-        self.axes.SetZTitle(tr("tangent.axis.g_scaled"))
-        for prop in (
-            self.axes.GetTitleTextProperty(0),
-            self.axes.GetTitleTextProperty(1),
-            self.axes.GetTitleTextProperty(2),
-            self.axes.GetLabelTextProperty(0),
-            self.axes.GetLabelTextProperty(1),
-            self.axes.GetLabelTextProperty(2),
-        ):
-            prop.SetColor(0.0, 0.0, 0.0)
-        self.axes.GetXAxesLinesProperty().SetColor(0, 0, 0)
-        self.axes.GetYAxesLinesProperty().SetColor(0, 0, 0)
-        self.axes.GetZAxesLinesProperty().SetColor(0, 0, 0)
-
-        # 两个 colorbar
-        self._scalar_bar_a = vtk.vtkScalarBarActor()
-        self._scalar_bar_a.SetTitle("G_alpha")
-        self._scalar_bar_a.SetNumberOfLabels(5)
-        self._scalar_bar_a.GetTitleTextProperty().SetColor(0, 0, 0)
-        self._scalar_bar_a.GetLabelTextProperty().SetColor(0, 0, 0)
-        self._scalar_bar_a.SetPosition(0.01, 0.25)
-        self._scalar_bar_a.SetWidth(0.06)
-        self._scalar_bar_a.SetHeight(0.5)
-
-        self._scalar_bar_b = vtk.vtkScalarBarActor()
-        self._scalar_bar_b.SetTitle("G_beta")
-        self._scalar_bar_b.SetNumberOfLabels(5)
-        self._scalar_bar_b.GetTitleTextProperty().SetColor(0, 0, 0)
-        self._scalar_bar_b.GetLabelTextProperty().SetColor(0, 0, 0)
-        self._scalar_bar_b.SetPosition(0.93, 0.25)
-        self._scalar_bar_b.SetWidth(0.06)
-        self._scalar_bar_b.SetHeight(0.5)
-
-        plots_lay.addWidget(self.vtk_holder, 1)
-
-        # ---- 右: matplotlib 2D 三角图 ----
+        # 单一二维组成图区域
         self.matplotlib_holder = QWidget()
         self.matplotlib_holder.setAutoFillBackground(True)
         self.matplotlib_holder.setStyleSheet("background: white;")
 
-        right_lay = QVBoxLayout(self.matplotlib_holder)
-        right_lay.setContentsMargins(0, 0, 0, 0)
-        right_lay.setSpacing(0)
+        plot_layout = QVBoxLayout(self.matplotlib_holder)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+        plot_layout.setSpacing(0)
 
         self.fig = Figure(figsize=(1, 1))
         self.fig.patch.set_facecolor("white")
@@ -707,15 +453,9 @@ class CommonTangentDialog(QDialog):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
 
-        right_lay.addWidget(self.nav_toolbar)
-        right_lay.addWidget(self.canvas, stretch=1)
-
-        plots_lay.addWidget(self.matplotlib_holder, 1)
-        plots_lay.setStretch(0, 1)
-        plots_lay.setStretch(1, 1)
-
-        # 让 VTK 侧顶部占位栏与实际 NavToolbar 高度一致
-        self._sync_vtk_top_spacer_height()
+        plot_layout.addWidget(self.nav_toolbar)
+        plot_layout.addWidget(self.canvas, stretch=1)
+        root.addWidget(self.matplotlib_holder, stretch=1)
 
         # 初始化一张空白 2D 图，避免 stale pixel buffer
         self._init_2d_empty()
@@ -825,69 +565,15 @@ class CommonTangentDialog(QDialog):
         self.ax2d.set_title(
             tr("tangent.plot.awaiting", a=a, b=b, c=c)
         )
-        self.canvas.draw()
-
-    def _sync_vtk_top_spacer_height(self):
-        """让 VTK 容器顶部的占位栏和对面 NavToolbar 高度保持一致,
-        使 3D 视图和 2D 画布的顶边对齐."""
-        # NavToolbar 的推荐高度
-        h = self.nav_toolbar.sizeHint().height()
-        if h <= 0:
-            h = 30
-        self._vtk_top_spacer.setFixedHeight(h)
-
-    def _safe_render_vtk(self):
-        if getattr(self, "_closing", False):
-            return
-        if not hasattr(self, "vtk_widget") or self.vtk_widget is None:
-            return
-        try:
-            rw = self.vtk_widget.GetRenderWindow()
-            if rw is not None:
-                rw.Render()
-        except Exception:
-            import traceback
-
-            traceback.print_exc()
+        self.canvas.draw_idle()
 
     def _schedule_view_refresh(self):
-        """Coalesce Qt, Matplotlib and native VTK redraws after layout settles."""
-        if not self._closing and hasattr(self, "_layout_refresh_timer"):
-            self._layout_refresh_timer.start()
-
-    def _refresh_views_after_layout(self):
-        # First erase exposed areas through the normal Qt backing store.  The
-        # QVTK widget paints directly to a Win32 DC and therefore must render
-        # only after its ordinary Qt containers have reached final geometry.
-        self._sync_vtk_top_spacer_height()
-        for container in (
-            getattr(self, "plots_row", None),
-            getattr(self, "vtk_holder", None),
-            getattr(self, "matplotlib_holder", None),
-        ):
-            if container is not None:
-                container.repaint()
-
-        if hasattr(self, "canvas") and self.canvas is not None:
-            try:
-                self.canvas.draw()
-            except Exception:
-                import traceback
-
-                traceback.print_exc()
-
-        self._safe_render_vtk()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._schedule_view_refresh()
+        """Request one coalesced Matplotlib refresh on the Qt event loop."""
+        if not self._closing and hasattr(self, "canvas"):
+            self.canvas.draw_idle()
 
     def showEvent(self, event):
         super().showEvent(event)
-
-        if not self._vtk_initialized:
-            self.iren.Initialize()
-            self._vtk_initialized = True
 
         QTimer.singleShot(0, self._finish_first_show)
 
@@ -895,20 +581,30 @@ class CommonTangentDialog(QDialog):
         if self._closing:
             return
 
-        self._sync_vtk_top_spacer_height()
-
         if self._pending_initial_compute:
             self._pending_initial_compute = False
             self.on_compute()
-        self._schedule_view_refresh()
 
     # --------- 槽 ---------
     def on_load_csv(self, which):
-        path, _ = QFileDialog.getOpenFileName(
+        if self._csv_load_in_progress:
+            return
+        self._csv_load_in_progress = True
+        self.btn_load_a.setEnabled(False)
+        self.btn_load_b.setEnabled(False)
+        try:
+            self._load_csv(which)
+        finally:
+            self._csv_load_in_progress = False
+            self.btn_load_a.setEnabled(True)
+            self.btn_load_b.setEnabled(True)
+
+    def _load_csv(self, which):
+        path, _ = get_open_file_name(
             self,
             tr("tangent.dialog.select_phase", phase=which),
-            "",
             tr("filter.csv_txt_all"),
+            self.directory_provider,
         )
         if not path:
             return
@@ -969,7 +665,7 @@ class CommonTangentDialog(QDialog):
             )
         self._configure_component_ui(canonical)
         if len(canonical) == 3:
-            self._apply_section()
+            self._apply_section(compute=False)
         else:
             self.lbl_result.setText(tr("tangent.status.configure_section"))
 
@@ -987,116 +683,8 @@ class CommonTangentDialog(QDialog):
         except Exception as e:
             QMessageBox.critical(self, tr("tangent.compute_failed"), str(e))
             return
-        self.draw_3d()
         self.draw_2d()
         self.on_update_point()
-
-    # --------- 3D 绘制 ---------
-    def draw_3d(self):
-        self.renderer.RemoveAllViewProps()
-        if self.tangent_result is None:
-            return
-        if self.phase_a is None or self.phase_b is None:
-            return
-        grid = self.tangent_result["grid"]
-        Ga = np.asarray(self.phase_a(grid[:, 0], grid[:, 1]), float)
-        Gb = np.asarray(self.phase_b(grid[:, 0], grid[:, 1]), float)
-
-        g_min = float(min(Ga.min(), Gb.min()))
-        g_max = float(max(Ga.max(), Gb.max()))
-        g_span = max(g_max - g_min, 1e-9)
-        self._zscale = 0.6 / g_span
-
-        # alpha surface, rainbow cmap, 不透明
-        surf_a = _build_surface_vtk(grid, Ga, zscale=self._zscale)
-        mapper_a = vtk.vtkPolyDataMapper()
-        mapper_a.SetInputData(surf_a)
-        lut_a = _make_lut("rainbow", (Ga.min(), Ga.max()))
-        mapper_a.SetLookupTable(lut_a)
-        mapper_a.SetScalarRange(Ga.min(), Ga.max())
-        mapper_a.ScalarVisibilityOn()
-        actor_a = vtk.vtkActor()
-        actor_a.SetMapper(mapper_a)
-        actor_a.GetProperty().SetOpacity(0.95)
-        self.renderer.AddActor(actor_a)
-
-        # beta surface, jet cmap, 半透明 + 显示三角网格线
-        surf_b = _build_surface_vtk(grid, Gb, zscale=self._zscale)
-        mapper_b = vtk.vtkPolyDataMapper()
-        mapper_b.SetInputData(surf_b)
-        lut_b = _make_lut("jet", (Gb.min(), Gb.max()))
-        mapper_b.SetLookupTable(lut_b)
-        mapper_b.SetScalarRange(Gb.min(), Gb.max())
-        mapper_b.ScalarVisibilityOn()
-        actor_b = vtk.vtkActor()
-        actor_b.SetMapper(mapper_b)
-        actor_b.GetProperty().SetOpacity(0.45)
-        actor_b.GetProperty().EdgeVisibilityOn()
-        actor_b.GetProperty().SetEdgeColor(0, 0, 0)
-        actor_b.GetProperty().SetLineWidth(0.5)
-        self.renderer.AddActor(actor_b)
-
-        # 混合相三角片(金色)
-        mixed_pd = _build_mixed_faces_vtk(
-            self.tangent_result["mixed_faces_3d"], zscale=self._zscale
-        )
-        if mixed_pd is not None:
-            m = vtk.vtkPolyDataMapper()
-            m.SetInputData(mixed_pd)
-            m.ScalarVisibilityOff()
-            a = vtk.vtkActor()
-            a.SetMapper(m)
-            a.GetProperty().SetColor(1.0, 0.84, 0.0)  # gold
-            a.GetProperty().EdgeVisibilityOn()
-            a.GetProperty().SetEdgeColor(0, 0, 0)
-            a.GetProperty().SetLineWidth(1.0)
-            self.renderer.AddActor(a)
-
-        # tie lines(黑色细线)
-        tie_pd = _build_tie_lines_vtk(
-            self.tangent_result["tie_segments_3d"], zscale=self._zscale
-        )
-        if tie_pd is not None:
-            m = vtk.vtkPolyDataMapper()
-            m.SetInputData(tie_pd)
-            m.ScalarVisibilityOff()
-            a = vtk.vtkActor()
-            a.SetMapper(m)
-            a.GetProperty().SetColor(0, 0, 0)
-            a.GetProperty().SetLineWidth(1.5)
-            self.renderer.AddActor(a)
-
-        # colorbars
-        self._scalar_bar_a.SetLookupTable(lut_a)
-        self._scalar_bar_b.SetLookupTable(lut_b)
-        self.renderer.AddActor2D(self._scalar_bar_a)
-        self.renderer.AddActor2D(self._scalar_bar_b)
-
-        # 坐标轴边界
-        x_range = (0.0, 1.0)
-        y_range = (0.0, 1.0)
-        z_range = (g_min * self._zscale, g_max * self._zscale)
-        a_name, b_name, _ = self.active_components
-        self.axes.SetXTitle(a_name)
-        self.axes.SetYTitle(b_name)
-        self.axes.SetZTitle(tr("tangent.axis.g_scaled"))
-        self.axes.SetBounds(
-            x_range[0],
-            x_range[1],
-            y_range[0],
-            y_range[1],
-            z_range[0],
-            z_range[1],
-        )
-        self.axes.SetCamera(self.renderer.GetActiveCamera())
-        self.renderer.AddActor(self.axes)
-
-        # 等轴测视角
-        self.renderer.ResetCamera()
-        cam = self.renderer.GetActiveCamera()
-        cam.Azimuth(30)
-        cam.Elevation(25)
-        self.renderer.ResetCameraClippingRange()
 
     def draw_2d(self):
         self.fig.patch.set_facecolor("white")
@@ -1224,26 +812,6 @@ class CommonTangentDialog(QDialog):
 
     def closeEvent(self, event):
         self._closing = True
-
-        try:
-            if (
-                hasattr(self, "_layout_refresh_timer")
-                and self._layout_refresh_timer is not None
-            ):
-                self._layout_refresh_timer.stop()
-        except Exception:
-            import traceback
-
-            traceback.print_exc()
-
-        # 彻底释放 VTK 资源, 避免 Qt 关闭时残留 OpenGL 上下文报错
-        try:
-            if hasattr(self, "vtk_widget") and self.vtk_widget is not None:
-                self.vtk_widget.Finalize()
-        except Exception:
-            import traceback
-
-            traceback.print_exc()
         super().closeEvent(event)
 
 
