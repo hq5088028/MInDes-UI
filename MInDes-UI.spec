@@ -36,6 +36,8 @@ hiddenimports = [
     'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',
     'vtkmodules.all',
     'vtkmodules.qt.QVTKRenderWindowInteractor',
+    # XDMF/HDF5 结果读取 (vtkXdmfReader)
+    'vtkmodules.vtkIOXdmf2',
     'matplotlib.backends.backend_qtagg',
     'openpyxl',
     'mindes_ui.i18n',

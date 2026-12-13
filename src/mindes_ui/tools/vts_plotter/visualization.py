@@ -1,4 +1,4 @@
-"""VTS rendering engine for VTS Plotter."""
+"""Rendering engine for the result plotter (VTS and XDMF/HDF5 input)."""
 
 from __future__ import annotations
 
@@ -8,19 +8,17 @@ import vtk
 
 from pathlib import Path
 
+from ...mesh_io import (
+    extract_voi,
+    load_dataset,
+    structured_dimensions,
+    trim_boundary_layer,
+)
 
-def load_vts_file(path: str) -> vtk.vtkStructuredGrid | None:
-    """Load a .vts file and return a vtkStructuredGrid."""
-    try:
-        reader = vtk.vtkXMLStructuredGridReader()
-        reader.SetFileName(path)
-        reader.Update()
-        output = reader.GetOutput()
-        if output and output.GetNumberOfPoints() > 0:
-            return output
-        return None
-    except Exception:
-        return None
+
+def load_vts_file(path: str) -> vtk.vtkDataSet | None:
+    """Load a ``.vts`` or ``.xdmf`` file and return a ``vtkDataSet``."""
+    return load_dataset(path)
 
 
 def get_vts_fields(grid: vtk.vtkDataSet) -> list[tuple[str, str, str]]:
@@ -76,32 +74,16 @@ def _get_field_range(grid: vtk.vtkDataSet, scalar_name: str) -> tuple[float, flo
     return (0.0, 1.0)
 
 
-def apply_data_pipeline(grid: vtk.vtkStructuredGrid, config) -> vtk.vtkDataSet:
+def apply_data_pipeline(grid: vtk.vtkDataSet, config) -> vtk.vtkDataSet:
     """Apply data processing pipeline: with_boundary -> threshold filter -> subregion extraction.
     Returns processed vtkDataSet."""
     current = grid
 
-    # 1. With Boundary
+    # 1. With Boundary (only index-based datasets have a boundary layer to drop)
     if not config.with_boundary:
-        if isinstance(current, vtk.vtkStructuredGrid):
-            ext = list(current.GetExtent())
-            nx = ext[1] - ext[0] + 1
-            ny = ext[3] - ext[2] + 1
-            nz = ext[5] - ext[4] + 1
-            if nx >= 3 and ny >= 3 and nz >= 3:
-                extr = vtk.vtkExtractGrid()
-                extr.SetInputData(current)
-                extr.SetVOI(
-                    ext[0] + 1,
-                    ext[1] - 1,
-                    ext[2] + 1,
-                    ext[3] - 1,
-                    ext[4] + 1,
-                    ext[5] - 1,
-                )
-                extr.Update()
-                if extr.GetOutput().GetNumberOfPoints() > 0:
-                    current = extr.GetOutput()
+        trimmed = trim_boundary_layer(current)
+        if trimmed is not None:
+            current = trimmed[0]
 
     # 2. Threshold filter
     if config.filter_enabled and config.filter_field:
@@ -116,35 +98,33 @@ def apply_data_pipeline(grid: vtk.vtkStructuredGrid, config) -> vtk.vtkDataSet:
 
     # 3. Subregion extraction
     if config.subregion_enabled:
-        if not isinstance(current, vtk.vtkStructuredGrid):
-            pass
-        else:
-            voi = vtk.vtkExtractGrid()
-            voi.SetInputData(current)
-            ext = list(current.GetExtent())
-            imin = max(ext[0], config.subregion_imin)
+        dims = structured_dimensions(current)
+        if dims is not None:
+            nx, ny, nz = dims
+            imin = max(0, config.subregion_imin)
             imax = (
-                min(ext[1], config.subregion_imax)
+                min(nx - 1, config.subregion_imax)
                 if config.subregion_imax >= 0
-                else ext[1]
+                else nx - 1
             )
-            jmin = max(ext[2], config.subregion_jmin)
+            jmin = max(0, config.subregion_jmin)
             jmax = (
-                min(ext[3], config.subregion_jmax)
+                min(ny - 1, config.subregion_jmax)
                 if config.subregion_jmax >= 0
-                else ext[3]
+                else ny - 1
             )
-            kmin = max(ext[4], config.subregion_kmin)
+            kmin = max(0, config.subregion_kmin)
             kmax = (
-                min(ext[5], config.subregion_kmax)
+                min(nz - 1, config.subregion_kmax)
                 if config.subregion_kmax >= 0
-                else ext[5]
+                else nz - 1
             )
             if imax > imin and jmax > jmin and kmax >= kmin:
-                voi.SetVOI(imin, imax, jmin, jmax, kmin, kmax)
-                voi.Update()
-                if voi.GetOutput().GetNumberOfPoints() > 0:
-                    current = voi.GetOutput()
+                extracted = extract_voi(
+                    current, imin, imax, jmin, jmax, kmin, kmax
+                )
+                if extracted is not None:
+                    current = extracted[0]
 
     return current
 
@@ -526,7 +506,7 @@ def render_scene(
     lut = make_lookup_table(config.colormap, (config.color_min, config.color_max))
 
     # Apply data pipeline
-    processed = apply_data_pipeline(vtk.vtkStructuredGrid.SafeDownCast(grid), config)
+    processed = apply_data_pipeline(grid, config)
     if processed.GetNumberOfPoints() == 0:
         return []
 

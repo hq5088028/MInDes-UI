@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QLineEdit,
     QSlider,
+    QSpinBox,
     QSizePolicy,
     QScrollArea,
     QWidget,
@@ -49,9 +50,18 @@ class ControlPanelMixin(_Base):
         # =====================================================
         # Load
         # =====================================================
-        self.load_btn: QPushButton = QPushButton(tr("vts.load_folder"))
+        self.load_btn: QPushButton = QPushButton(tr("vts.load_file"))
         self.load_btn.clicked.connect(self._load_vts_interactive)
         layout.addWidget(self.load_btn)
+
+        self.load_folder_btn: QPushButton = QPushButton(tr("vts.load_folder"))
+        self.load_folder_btn.clicked.connect(self._load_vts_folder_interactive)
+        layout.addWidget(self.load_folder_btn)
+
+        self.reset_btn: QPushButton = QPushButton(tr("common.reset"))
+        self.reset_btn.clicked.connect(self.reset_viewer)
+        self.reset_btn.setToolTip(tr("vts.reset_view"))
+        layout.addWidget(self.reset_btn)
 
         # =====================================================
         # Background
@@ -71,7 +81,7 @@ class ControlPanelMixin(_Base):
         )
         set_combo_value(self.bg_color_combo, "Light Gray")
         self.bg_color_combo.currentIndexChanged.connect(
-            lambda _index: self.update_background_color(combo_value(self.bg_color_combo))
+            lambda _index: self.update_background_color()
         )
         bg_layout.addWidget(self.bg_color_combo)
         layout.addLayout(bg_layout)
@@ -112,7 +122,18 @@ class ControlPanelMixin(_Base):
         self.auto_update_interval_combo.setEnabled(True)
         auto_layout.addWidget(self.auto_update_interval_combo)
 
-        playback_layout.addLayout(auto_layout)
+        self.refresh_btn = QPushButton("🔄")
+        self.refresh_btn.setMaximumWidth(30)
+        self.refresh_btn.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        self.refresh_btn.clicked.connect(self.refresh_file_list)
+        self.refresh_btn.setToolTip(tr("vts.reload_files"))
+        auto_layout.addWidget(self.refresh_btn)
+
+        self.auto_update_row: QWidget = QWidget()
+        self.auto_update_row.setLayout(auto_layout)
+        playback_layout.addWidget(self.auto_update_row)
 
         # === 添加分隔线 ===
         separator = QFrame()
@@ -125,25 +146,12 @@ class ControlPanelMixin(_Base):
         self.playback_status_label = QLabel(tr("vts.status.no_data_loaded"))
         playback_layout.addWidget(self.playback_status_label)
 
-        file_layout = QHBoxLayout()
-        file_layout.addWidget(QLabel(tr("vts.files")))
+        # The combo is hidden now that the frame slider drives navigation; it
+        # is kept as internal state shared with the playback code paths.
         self.file_combo: QComboBox = QComboBox()
         self.file_combo.currentIndexChanged.connect(self.on_file_combo_changed)
-        self.file_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.file_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
-        )
-        file_layout.addWidget(self.file_combo)
-
-        self.refresh_btn = QPushButton("🔄")
-        self.refresh_btn.setMaximumWidth(30)
-        self.refresh_btn.setSizePolicy(
-            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
-        )
-        self.refresh_btn.clicked.connect(self.refresh_file_list)
-        self.refresh_btn.setToolTip(tr("vts.reload_files"))
-        file_layout.addWidget(self.refresh_btn)
-        playback_layout.addLayout(file_layout)
+        self.file_combo.setVisible(False)
+        playback_layout.addWidget(self.file_combo)
 
         field_layout = QHBoxLayout()
         field_layout.addWidget(QLabel(tr("vts.fields")))
@@ -154,6 +162,33 @@ class ControlPanelMixin(_Base):
         )
         field_layout.addWidget(self.field_combo)
         playback_layout.addLayout(field_layout)
+
+        # =====================================================
+        # Frame / time series navigation (Paraview-like)
+        # Placed below "Loaded: <file>" and "Data Fields:".
+        # =====================================================
+        self.time_group: QGroupBox = QGroupBox(tr("vts.time_series"))
+        time_layout = QVBoxLayout()
+        self.time_label: QLabel = QLabel("")
+        self.time_label.setWordWrap(True)
+        time_layout.addWidget(self.time_label)
+
+        time_row = QHBoxLayout()
+        self.time_slider: QSlider = QSlider(Qt.Orientation.Horizontal)
+        self.time_slider.setRange(0, 0)
+        self.time_slider.valueChanged.connect(self.on_time_control_changed)
+        time_row.addWidget(self.time_slider)
+
+        self.time_spin: QSpinBox = QSpinBox()
+        self.time_spin.setRange(0, 0)
+        self.time_spin.setMinimumWidth(80)
+        self.time_spin.valueChanged.connect(self.on_time_control_changed)
+        time_row.addWidget(self.time_spin)
+        time_layout.addLayout(time_row)
+
+        self.time_group.setLayout(time_layout)
+        self.time_group.setVisible(False)
+        playback_layout.addWidget(self.time_group)
 
         # === 添加分隔线 ===
         separator = QFrame()
@@ -691,7 +726,10 @@ class ControlPanelMixin(_Base):
     def _disable_all_interactive_controls(self, disable=True):
         widgets = [
             self.load_btn,
+            self.load_folder_btn,
             self.file_combo,
+            self.time_slider,
+            self.time_spin,
             self.field_combo,
             self.colormap_combo,
             self.auto_range_checkbox,

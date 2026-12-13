@@ -23,7 +23,18 @@ import shutil
 import subprocess  # 👈 用于跨平台兼容（可选）
 
 # 允许的文件扩展名（小写）
-ALLOWED_EXTENSIONS = {".mindes", ".dat", ".txt", ".vts"}
+# .xdmf/.xdmf2/.xmf 是 XDMF 描述文件，.h5/.hdf5 是它引用的同名 HDF5 重数据文件
+ALLOWED_EXTENSIONS = {
+    ".mindes",
+    ".dat",
+    ".txt",
+    ".vts",
+    ".xdmf",
+    ".xdmf2",
+    ".xmf",
+    ".h5",
+    ".hdf5",
+}
 
 
 class FileBrowserWidget(QWidget):

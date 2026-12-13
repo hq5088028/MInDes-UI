@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QResizeEvent, QShowEvent
 import vtk
+from .mesh_io import DatasetFrame, XdmfTimeSeries
 from .vts_viewer.ui_vtk_view import VTKViewMixin
 from .vts_viewer.ui_control_panel import ControlPanelMixin
 from .vts_viewer.data_loader import VTSDataLoaderMixin
@@ -81,10 +82,11 @@ class VTSViewerWidget(
         self.tab_widget.setTabEnabled(1, False)  # 🔑 禁用/启用 tab
         main_layout.addWidget(control_panel)
         main_layout.addWidget(self.tab_widget)
-        # vts files
+        # vts files / xdmf time series
         self.vts_folder = None
         self.vts_prefix = None
-        self.vts_file_list = []  # 排序后的完整路径列表
+        self.frames: list[DatasetFrame] = []  # 排序后的结果帧列表
+        self.xdmf_series: XdmfTimeSeries | None = None
         self.current_file_index = -1  # 当前播放索引
         self._pending_vts_folder = None
         self.auto_update_timer = None  # QTimer 用于自动刷新
@@ -93,9 +95,10 @@ class VTSViewerWidget(
         self.is_sequential_playing = False
 
         # 构造后台加载，双缓冲式播放
-        self.frame_buffer = queue.Queue(maxsize=2)  # 双缓冲
+        self.frame_buffer = queue.Queue(maxsize=3)  # 预加载缓冲
         self.playback_worker = None
         self.stop_playback_event = threading.Event()
+        self._preload_done = True  # 当前没有预加载线程在运行
         self._loaded_or_queued_indices = set()  # 已加载或已入队的帧索引
         self._loaded_indices_lock = threading.Lock()  # 保护集合的锁
         # 构造渲染管线：

@@ -67,7 +67,7 @@ class VTSPlotterDialog(QDialog):
         self.settings = QSettings("MInDes", "MInDes-UI")
         self.state = self._load_state()
         self.vtk_config, self._dataset_style_templates = self._load_3d_visual_style()
-        self.frames: dict[str, vtk.vtkStructuredGrid] = {}
+        self.frames: dict[str, vtk.vtkDataSet] = {}
         self.cards: list[VtsDatasetCard] = []
         self._select_all_loading = False
         self._closing = False
