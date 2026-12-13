@@ -10,5 +10,5 @@ MInDes-UI.exe
 /.venv
 
 *.egg-info
-/docs
 /tests
+/docs

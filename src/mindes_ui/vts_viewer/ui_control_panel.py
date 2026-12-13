@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, cast
 import vtk
 import os
 
+from .utils import finite_vtk_range
+
 from PySide6.QtWidgets import (
     QGroupBox,
     QVBoxLayout,
@@ -707,7 +709,11 @@ class ControlPanelMixin(_Base):
         else:
             array = self.compute_magnitude_array(field_name)
         if array:
-            rmin, rmax = array.GetRange()
+            finite_range = finite_vtk_range(array)
+            if finite_range is None:
+                rmin, rmax = 0.0, 1.0
+            else:
+                rmin, rmax = finite_range
             self.min_spin.blockSignals(True)
             self.max_spin.blockSignals(True)
             self.min_spin.setValue(rmin)

@@ -10,6 +10,8 @@ from ..i18n import combo_value, tr
 from ..mesh_io import trim_boundary_layer
 from PySide6.QtCore import Qt
 
+from .utils import finite_vtk_range, sanitized_vtk_array
+
 if TYPE_CHECKING:
     from ._types import VTSViewerProtocol as _Base
 else:
@@ -80,9 +82,21 @@ class VisualizationMixin(_Base):
             else:
                 return
 
-        # Update range
-        if self.auto_range_checkbox.isChecked():
-            rmin, rmax = scalar_arr.GetRange()
+        # Update range without allowing NaN/Inf sentinel values into VTK.
+        finite_range = finite_vtk_range(scalar_arr)
+        has_finite_scalars = finite_range is not None
+        if not has_finite_scalars:
+            if self.auto_range_checkbox.isChecked():
+                self.min_spin.blockSignals(True)
+                self.max_spin.blockSignals(True)
+                self.min_spin.setValue(0.0)
+                self.max_spin.setValue(1.0)
+                self.min_spin.blockSignals(False)
+                self.max_spin.blockSignals(False)
+            self._render_geometry_without_scalars(grid_to_render)
+            self.playback_status_label.setText(tr("vts.status.no_valid_points"))
+        elif self.auto_range_checkbox.isChecked():
+            rmin, rmax = finite_range
             self.min_spin.blockSignals(True)
             self.max_spin.blockSignals(True)
             self.min_spin.setValue(rmin)
@@ -93,15 +107,30 @@ class VisualizationMixin(_Base):
             rmin = self.min_spin.value()
             rmax = self.max_spin.value()
             if rmin >= rmax:
-                rmin, rmax = scalar_arr.GetRange()
+                rmin, rmax = finite_range
 
-        # prepare lut
-        self._create_lookup_table(combo_value(self.colormap_combo), (rmin, rmax))
+        if has_finite_scalars:
+            render_array = sanitized_vtk_array(scalar_arr, scalar_name)
+            if render_array is not scalar_arr:
+                render_grid = grid_to_render.NewInstance()
+                render_grid.ShallowCopy(grid_to_render)
+                render_grid.GetPointData().AddArray(render_array)
+                render_grid.GetPointData().SetActiveScalars(scalar_name)
+                if is_vector:
+                    vectors = grid_to_render.GetPointData().GetArray(field_name)
+                    render_grid.GetPointData().AddArray(
+                        sanitized_vtk_array(vectors, field_name, replacement=0.0)
+                    )
+                grid_to_render = render_grid
+            # prepare lut
+            self._create_lookup_table(combo_value(self.colormap_combo), (rmin, rmax))
 
         mode = self.current_vis_mode
 
         # === 渲染当前模式（复用 actor）===
-        if mode == "Surface":
+        if not has_finite_scalars:
+            pass
+        elif mode == "Surface":
             self._render_surface_actor(grid_to_render, scalar_name, with_grid=False)
         elif mode == "Surface with Grid":
             self._render_surface_actor(grid_to_render, scalar_name, with_grid=True)
@@ -177,7 +206,7 @@ class VisualizationMixin(_Base):
             if self._cube_axes_actor:
                 self._cube_axes_actor.VisibilityOff()
 
-        if self.show_colorbar_checkbox.isChecked():
+        if self.show_colorbar_checkbox.isChecked() and has_finite_scalars:
             if not self._scalar_bar_actor:
                 scalar_bar = vtk.vtkScalarBarActor()
                 scalar_bar.SetLookupTable(self.lut)
@@ -234,6 +263,7 @@ class VisualizationMixin(_Base):
         self.surface_mapper.SelectColorArray(scalar_name)
         self.surface_mapper.SetLookupTable(self.lut)
         self.surface_mapper.UseLookupTableScalarRangeOn()
+        self.surface_mapper.ScalarVisibilityOn()
         self.surface_actor.GetProperty().SetOpacity(current_opacity)  # 修正透明度
         self.surface_actor.GetProperty().SetRepresentationToSurface()
         self.surface_actor.VisibilityOn()
@@ -275,6 +305,7 @@ class VisualizationMixin(_Base):
         self.clip_mapper.SelectColorArray(scalar_name)
         self.clip_mapper.SetLookupTable(self.lut)
         self.clip_mapper.UseLookupTableScalarRangeOn()
+        self.clip_mapper.ScalarVisibilityOn()
         self.clip_actor.GetProperty().SetOpacity(self.opacity_slider.value() / 100.0)
         self.clip_actor.VisibilityOn()
 
@@ -313,6 +344,7 @@ class VisualizationMixin(_Base):
         self.contour_mapper.SelectColorArray(scalar_name)
         self.contour_mapper.SetLookupTable(self.lut)
         self.contour_mapper.UseLookupTableScalarRangeOn()
+        self.contour_mapper.ScalarVisibilityOn()
         self.contour_actor.GetProperty().SetOpacity(self.opacity_slider.value() / 100.0)
         self.contour_actor.VisibilityOn()
 
@@ -418,7 +450,7 @@ class VisualizationMixin(_Base):
     # Background
     # =====================================================
 
-    def update_background_color(self):
+    def update_background_color(self, *_signal_args):
         """根据下拉栏选择更新背景颜色"""
         # 从下拉栏获取颜色
         color_name = combo_value(self.bg_color_combo)
@@ -554,6 +586,23 @@ class VisualizationMixin(_Base):
             magnitude.SetValue(i, mag)
         return magnitude
 
+    def _render_geometry_without_scalars(self, grid):
+        """Show the current frame geometry without using an invalid scalar array."""
+        self.surface_mapper.SetInputData(grid)
+        self.surface_mapper.ScalarVisibilityOff()
+        self.surface_actor.GetProperty().SetColor(0.75, 0.75, 0.75)
+        self.surface_actor.GetProperty().SetOpacity(
+            self.opacity_slider.value() / 100.0
+        )
+        self.surface_actor.GetProperty().SetRepresentationToSurface()
+        self.surface_actor.VisibilityOn()
+
+        self.wire_mapper.SetInputData(grid)
+        self.wire_mapper.ScalarVisibilityOff()
+        self.wire_actor.VisibilityOn()
+        if self._scalar_bar_actor:
+            self._scalar_bar_actor.VisibilityOff()
+
     def array_magnitude_name(self, vector_array_name):
         return f"{vector_array_name}_magnitude"
 
@@ -578,6 +627,7 @@ class VisualizationMixin(_Base):
         elif colormap_name == "Plasma":
             self._setup_plasma_lut(self.lut)
         self.lut.SetTableRange(*table_range)
+        self.lut.SetNanColor(0.5, 0.5, 0.5, 1.0)
         self.lut.Build()
         self._current_colormap = colormap_name
         self._current_lut_range = table_range

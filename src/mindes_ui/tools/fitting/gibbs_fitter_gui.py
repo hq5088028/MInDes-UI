@@ -57,6 +57,8 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt import NavigationToolbar2QT as NavToolbar
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 
+from ...file_dialogs import DirectoryProvider, get_open_file_name
+from ..thermo_csv_mapping import select_thermo_csv_columns
 try:
     # 作为 Tools.FittingTools 包的子模块被 import 时
     from . import fitter_core as fc
@@ -69,8 +71,14 @@ DEFAULT_GRID_N = 80
 
 
 class FitterDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        directory_provider: DirectoryProvider | None = None,
+    ):
         super().__init__(parent)
+        self.directory_provider = directory_provider
         self.setWindowTitle(tr("fitter.title"))
         self.setWindowFlag(Qt.WindowType.Window, True)
         self._set_adaptive_dialog_size(parent)
@@ -250,13 +258,19 @@ class FitterDialog(QDialog):
 
     # -- actions ------------------------------------------------------------
     def on_load_csv(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, tr("fitter.dialog.select_csv"), "", tr("filter.csv_all")
+        path, _ = get_open_file_name(
+            self,
+            tr("fitter.dialog.select_csv"),
+            tr("filter.csv_all"),
+            self.directory_provider,
         )
         if not path:
             return
         try:
-            df = fc.load_csv(path)
+            mapped = select_thermo_csv_columns(path, "ternary_fit", self)
+            if mapped is None:
+                return
+            df = fc.validate_frame(mapped.frame)
         except Exception as e:
             QMessageBox.critical(self, tr("fitter.failed_load"), str(e))
             return

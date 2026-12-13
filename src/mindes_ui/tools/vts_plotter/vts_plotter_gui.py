@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 
+from ...file_dialogs import DirectoryProvider, get_open_file_name, get_open_file_names
 from ...i18n import tr
 from .models import (
     VtsDatasetConfig,
@@ -59,8 +60,14 @@ STATE_KEY = "vts_plotter/state_v1"
 
 
 class VTSPlotterDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        directory_provider: DirectoryProvider | None = None,
+    ):
         super().__init__(parent)
+        self.directory_provider = directory_provider
         self.setWindowTitle(tr("plotter.vts.title"))
         self.setWindowFlag(Qt.WindowType.Window, True)
         self._set_size(parent)
@@ -272,8 +279,11 @@ class VTSPlotterDialog(QDialog):
         self._refresh_cards()
 
     def add_vts(self):
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, tr("plotter.add_vts"), "", tr("filter.vts_files")
+        paths, _ = get_open_file_names(
+            self,
+            tr("plotter.add_vts"),
+            tr("filter.vts_files"),
+            self.directory_provider,
         )
         for path in paths:
             try:
@@ -757,11 +767,11 @@ class VTSPlotterDialog(QDialog):
         self.status.setText(tr("plotter.status.saved_3d_format", name=Path(path).name))
 
     def _load_3d_format_file(self, current, datasets, order, _format_templates):
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self,
             tr("plotter.load_3d_format"),
-            "",
             tr("filter.style_3d_json"),
+            self.directory_provider,
         )
         if not path:
             return None

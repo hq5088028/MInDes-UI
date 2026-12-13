@@ -1,12 +1,20 @@
 # MInDes.spec
 # Single-entry onedir build for MInDes-UI with embedded tools.
 #
-# Build command:
-#   pyinstaller MInDes.spec --noconfirm
+# Build command (output goes to dist/MInDes-UI by default):
+#   pyinstaller MInDes.spec --noconfirm --clean
+#
+# The result is a self-contained folder:
+#   dist/MInDes-UI/MInDes-UI.exe
+#   dist/MInDes-UI/_internal/...   (Python runtime, PySide6, VTK, matplotlib, ...)
+# Copy the whole folder to another Windows computer and run the exe; nothing
+# outside _internal is required (no Python installation, no pip packages).
 
 # -*- mode: python ; coding: utf-8 -*-
 
 block_cipher = None
+
+from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files
 
@@ -53,6 +61,7 @@ hiddenimports = [
     'mindes_ui.i18n.ja',
     # tools 以包方式被 import, 这里保险起见显式列出
     'mindes_ui.tools',
+    'mindes_ui.tools.thermo_csv_mapping',
     'mindes_ui.tools.csv_plotter',
     'mindes_ui.tools.csv_plotter.models',
     'mindes_ui.tools.csv_plotter.dataset_card',
@@ -62,11 +71,15 @@ hiddenimports = [
     'mindes_ui.tools.csv_plotter.vtk_properties',
     'mindes_ui.tools.csv_plotter.csv_plotter_gui',
     'mindes_ui.tools.common_tangent',
-    'mindes_ui.tools.common_tangent.common_tangent_o3_gui',
     'mindes_ui.tools.common_tangent.common_tangent_core',
+    'mindes_ui.tools.common_tangent.common_tangent_o2_core',
+    'mindes_ui.tools.common_tangent.common_tangent_o2_gui',
+    'mindes_ui.tools.common_tangent.common_tangent_o3_gui',
     'mindes_ui.tools.fitting',
-    'mindes_ui.tools.fitting.gibbs_fitter_gui',
     'mindes_ui.tools.fitting.fitter_core',
+    'mindes_ui.tools.fitting.binary_fitter_core',
+    'mindes_ui.tools.fitting.gibbs_fitter_gui',
+    'mindes_ui.tools.fitting.gibbs_fitter_o2_gui',
     'mindes_ui.tools.vts_plotter',
     'mindes_ui.tools.vts_plotter.models',
     'mindes_ui.tools.vts_plotter.dataset_card',
@@ -83,6 +96,18 @@ hiddenimports = [
     'mindes_ui.vts_viewer.visualization',
     'mindes_ui.vts_viewer.ui_plot_over_line',
     'mindes_ui.vts_viewer.utils',
+    # 主窗口周边模块（静态导入，列出以便分析结果稳定）
+    'mindes_ui.app',
+    'mindes_ui.build_simulation_widget',
+    'mindes_ui.file_browser_widget',
+    'mindes_ui.file_dialogs',
+    'mindes_ui.log_statistics_widget',
+    'mindes_ui.plot_config',
+    'mindes_ui.plot_property_dialog',
+    'mindes_ui.vts_viewer_widget',
+    # 运行期按需 import 的第三方模块
+    'openpyxl.cell._writer',
+    'openpyxl.styles',
 ]
 
 # ---------------------------------------------------------------------------
@@ -117,7 +142,7 @@ excludes = [
 # Analysis
 # ---------------------------------------------------------------------------
 a = Analysis(
-    ['src/mindes_ui/app.py'],
+    ['src/mindes_ui/__main__.py'],
     pathex=['src'],
     binaries=[],
     datas=datas,
@@ -130,6 +155,19 @@ a = Analysis(
     cipher=block_cipher,
     noarchive=False,
 )
+
+# Qt 6 uses the Windows system ICU, whose exports are unversioned.  A build
+# environment may put another ICU distribution on PATH (for example Poppler's
+# ICU 78); PyInstaller can then collect that DLL as Qt6Core's dependency even
+# though it exports version-suffixed symbols such as ``ucnv_open_78``.  Do not
+# ship those accidental PATH dependencies, or Qt6Core fails at startup with
+# WinError 127 while looking for ``ucnv_open``.
+def _is_external_icu(binary):
+    name = Path(binary[0]).name.lower()
+    return name == 'icuuc.dll' or (name.startswith('icudt') and name.endswith('.dll'))
+
+
+a.binaries = [binary for binary in a.binaries if not _is_external_icu(binary)]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
@@ -148,6 +186,9 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    # 所有依赖（Python 运行时、PySide6、VTK、matplotlib …）都放在
+    # MInDes-UI/_internal 下，目录整体拷贝即可在其他电脑运行。
+    contents_directory='_internal',
 )
 
 coll = COLLECT(

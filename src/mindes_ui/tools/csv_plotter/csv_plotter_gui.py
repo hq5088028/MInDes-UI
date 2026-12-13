@@ -34,6 +34,7 @@ from matplotlib.backends.backend_qt import NavigationToolbar2QT as NavigationToo
 from matplotlib.figure import Figure
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 
+from ...file_dialogs import DirectoryProvider, get_open_file_name, get_open_file_names
 from ...i18n import tr
 from ...plot_config import FigureConfig, new_curve
 from ...plot_property_dialog import PlotPropertyDialog
@@ -75,8 +76,14 @@ STYLE_3D_KEY = "csv_plotter/visual_3d_v1"
 
 
 class CSVPlotterDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        directory_provider: DirectoryProvider | None = None,
+    ):
         super().__init__(parent)
+        self.directory_provider = directory_provider
         self.setWindowTitle(tr("plotter.csv.title"))
         self.setWindowFlag(Qt.WindowType.Window, True)
         self._set_size(parent)
@@ -355,8 +362,11 @@ class CSVPlotterDialog(QDialog):
         self._sync_figure_curves()
 
     def add_csv(self):
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, tr("plotter.add_csv"), "", tr("filter.csv_files")
+        paths, _ = get_open_file_names(
+            self,
+            tr("plotter.add_csv"),
+            tr("filter.csv_files"),
+            self.directory_provider,
         )
         for path in paths:
             try:
@@ -840,11 +850,11 @@ class CSVPlotterDialog(QDialog):
         self.status.setText(tr("plotter.status.saved_2d_format", name=Path(path).name))
 
     def _load_2d_format_file(self, current, _format_templates):
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self,
             tr("plotter.load_2d_format"),
-            "",
             tr("filter.style_2d_json"),
+            self.directory_provider,
         )
         if not path:
             return None
@@ -1154,11 +1164,11 @@ class CSVPlotterDialog(QDialog):
         self.status.setText(tr("plotter.status.saved_3d_format", name=Path(path).name))
 
     def _load_3d_format_file(self, current, datasets, order, _format_templates):
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self,
             tr("plotter.load_3d_format"),
-            "",
             tr("filter.style_3d_json"),
+            self.directory_provider,
         )
         if not path:
             return None

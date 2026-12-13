@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
 import pandas as pd
 from PySide6.QtWidgets import (
     QWidget,
@@ -31,6 +32,18 @@ from .i18n import tr
 # === 定义候选文件名（按优先级排序，高 → 低）===
 LOG_CANDIDATES = ["Log.txt", "log.txt"]
 STAT_CANDIDATES = ["Statistics.txt", "data_statistics.txt"]
+
+
+def finite_plot_series(
+    x_values: pd.Series, y_values: pd.Series
+) -> tuple[pd.Series, pd.Series] | None:
+    """Build aligned numeric plot data while retaining invalid rows as gaps."""
+    x = pd.to_numeric(x_values, errors="coerce").astype(float)
+    y = pd.to_numeric(y_values, errors="coerce").astype(float)
+    valid = np.isfinite(x.to_numpy()) & np.isfinite(y.to_numpy())
+    if not valid.any():
+        return None
+    return x.where(valid, np.nan), y.where(valid, np.nan)
 
 
 class PopupComboBox(QComboBox):
@@ -605,19 +618,24 @@ class LogStatisticsWidget(QWidget):
             self.plot_canvas.draw()
             self.is_drawing = False
             return
-        x = self.data_df[x_col]
         ax1 = self.plot_figure.add_subplot(111)
         ax2 = None
 
         if y1_col != "-" and y1_col in self.data_df.columns:
-            ax1.plot(x, self.data_df[y1_col], "k-", label=y1_col)
-            ax1.set_ylabel(y1_col, color="black", fontweight="bold")
-            ax1.tick_params(axis="y", labelcolor="black")
+            series = finite_plot_series(self.data_df[x_col], self.data_df[y1_col])
+            if series is not None:
+                x, y = series
+                ax1.plot(x, y, "k-", label=y1_col)
+                ax1.set_ylabel(y1_col, color="black", fontweight="bold")
+                ax1.tick_params(axis="y", labelcolor="black")
         if y2_col != "-" and y2_col in self.data_df.columns and y2_col != y1_col:
-            ax2 = ax1.twinx()
-            ax2.plot(x, self.data_df[y2_col], "r--", label=y2_col)
-            ax2.set_ylabel(y2_col, color="tab:red", fontweight="bold")
-            ax2.tick_params(axis="y", labelcolor="tab:red")
+            series = finite_plot_series(self.data_df[x_col], self.data_df[y2_col])
+            if series is not None:
+                x, y = series
+                ax2 = ax1.twinx()
+                ax2.plot(x, y, "r--", label=y2_col)
+                ax2.set_ylabel(y2_col, color="tab:red", fontweight="bold")
+                ax2.tick_params(axis="y", labelcolor="tab:red")
 
         ax1.set_xlabel(x_col, color="black", fontweight="bold")
         ax1.grid(True, linestyle="--", alpha=0.5)
