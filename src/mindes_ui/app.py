@@ -133,7 +133,7 @@ class AboutDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("about.title"))
-        self.setFixedSize(400, 450)
+        self.setFixedSize(400, 480)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
 
         layout = QVBoxLayout()

@@ -125,7 +125,7 @@ STRINGS: dict[str, str] = {'app.title': 'MInDes - 미세구조 지능형 설계'
  'about.title': 'MInDes 소개',
  'about.version': '버전: {version}',
  'about.copyright': '저작권 © {years} MInDes 팀',
- 'about.copyright_owner': '저작권 © Qi Huang',
+ 'about.copyright_owner': '저작권\n© Qi Huang\n© Changsha Ruirui Technology Co., Ltd.',
  'about.links': "<a href='https://github.com/hq5088028/MInDes-UI' style='color:#0078d7;'>MInDes-UI "
                 "(GitHub)</a><br><a href='https://github.com/Microstructure-Intelligent-Design/MInDes' "
                 "style='color:#0078d7;'>MInDes-Solver (GitHub)</a>",

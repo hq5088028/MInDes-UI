@@ -126,7 +126,7 @@ STRINGS: dict[str, str] = {
     "about.title": "关于 MInDes",
     "about.version": "版本：{version}",
     "about.copyright": "版权所有 © {years} MInDes 团队",
-    "about.copyright_owner": "版权所有 © Qi Huang",
+    "about.copyright_owner": "版权所有\n© Qi Huang\n© 长沙锐睿科技有限公司",
     "about.links": "<a href='https://github.com/hq5088028/MInDes-UI' style='color:#0078d7;'>MInDes-UI（GitHub）</a><br><a href='https://github.com/Microstructure-Intelligent-Design/MInDes' style='color:#0078d7;'>MInDes-Solver（GitHub）</a>",
     "about.homepage": "主页：{url}",
     "about.email": "邮箱：{email}",
