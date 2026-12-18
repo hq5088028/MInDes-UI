@@ -18,6 +18,39 @@ else:
     _Base = object
 
 
+def _selected_warp_vector(viewer) -> str:
+    """Return the point vector array chosen for Warp-By-Vector (or empty)."""
+    combo = getattr(viewer, "warp_combo", None)
+    if combo is None:
+        return ""
+    value = combo.currentData()
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _warp_grid_by_vector(grid, vector_name: str, viewer):
+    """Warp the grid points along ``vector_name`` (returns None if unusable)."""
+    point_data = grid.GetPointData()
+    if point_data is None:
+        return None
+    vectors = point_data.GetArray(vector_name)
+    if vectors is None or vectors.GetNumberOfComponents() != 3:
+        return None
+    warp = vtk.vtkWarpVector()
+    warp.SetInputData(grid)
+    warp.SetInputArrayToProcess(
+        0, 0, 0, vtk.vtkDataObject.FIELD_ASSOCIATION_POINTS, vector_name
+    )
+    warp.SetScaleFactor(1.0)
+    warp.Update()
+    output = warp.GetOutput()
+    if output is None or output.GetNumberOfPoints() == 0:
+        return None
+    viewer._warp_filter = warp
+    return output
+
+
 class VisualizationMixin(_Base):
     """VTK rendering: surface, wireframe, clip, contour, arrows."""
 
@@ -52,18 +85,29 @@ class VisualizationMixin(_Base):
             self.playback_status_label.setText(tr("vts.status.no_valid_points"))
             return
 
+        # Warp by vector (optional, selected in the playback panel)
+        self._warp_filter = None
+        warp_vector = _selected_warp_vector(self)
+        if warp_vector:
+            warped = _warp_grid_by_vector(grid_to_render, warp_vector, self)
+            if warped is not None:
+                grid_to_render = warped
+
         # === 后续使用 grid_to_render 进行可视化 ===
         display_text = self.field_combo.currentText()
         if self.field_combo.currentData() == "__NO_FIELDS__":
             return
         is_vector = display_text.startswith("[V]")
+        is_tensor = display_text.startswith("[T]")
+        # Vectors and tensors both render their magnitude scalar
+        uses_magnitude = is_vector or is_tensor
         field_name = display_text[4:]
 
         # Always compute magnitude if needed
         mag_arr = None
         scalar_arr = None
         scalar_name = None
-        if is_vector:
+        if uses_magnitude:
             scalar_name = self.array_magnitude_name(field_name)
         else:
             scalar_name = field_name
@@ -71,7 +115,7 @@ class VisualizationMixin(_Base):
             scalar_arr = grid_to_render.GetPointData().GetArray(scalar_name)
             grid_to_render.GetPointData().SetActiveScalars(scalar_name)
         else:
-            if is_vector:
+            if uses_magnitude:
                 mag_arr = self.compute_magnitude_array(field_name, grid_to_render)
                 if not mag_arr:
                     return
@@ -116,11 +160,14 @@ class VisualizationMixin(_Base):
                 render_grid.ShallowCopy(grid_to_render)
                 render_grid.GetPointData().AddArray(render_array)
                 render_grid.GetPointData().SetActiveScalars(scalar_name)
-                if is_vector:
-                    vectors = grid_to_render.GetPointData().GetArray(field_name)
-                    render_grid.GetPointData().AddArray(
-                        sanitized_vtk_array(vectors, field_name, replacement=0.0)
-                    )
+                if uses_magnitude:
+                    source_array = grid_to_render.GetPointData().GetArray(field_name)
+                    if source_array is not None:
+                        render_grid.GetPointData().AddArray(
+                            sanitized_vtk_array(
+                                source_array, field_name, replacement=0.0
+                            )
+                        )
                 grid_to_render = render_grid
             # prepare lut
             self._create_lookup_table(combo_value(self.colormap_combo), (rmin, rmax))
@@ -569,21 +616,29 @@ class VisualizationMixin(_Base):
                 actor.VisibilityOff()
 
     def compute_magnitude_array(self, vector_array_name, grid=None):
+        """Compute magnitude for 3-component vectors and 9-component tensors.
+
+        Vectors use the Euclidean norm; 9-component tensors (row-major 3x3)
+        use the Frobenius norm so the whole tensor renders as one scalar.
+        """
         if grid is None:
             grid = self.current_data
         if not grid:
             return None
         vectors = grid.GetPointData().GetArray(vector_array_name)
-        if not vectors or vectors.GetNumberOfComponents() != 3:
+        if not vectors or vectors.GetNumberOfComponents() not in (3, 9):
             return None
         n_points = vectors.GetNumberOfTuples()
+        n_components = vectors.GetNumberOfComponents()
         magnitude = vtk.vtkFloatArray()
         magnitude.SetName(self.array_magnitude_name(vector_array_name))
         magnitude.SetNumberOfValues(n_points)
         for i in range(n_points):
-            vx, vy, vz = vectors.GetTuple3(i)
-            mag = math.sqrt(vx * vx + vy * vy + vz * vz)
-            magnitude.SetValue(i, mag)
+            total = 0.0
+            for component in range(n_components):
+                value = vectors.GetComponent(i, component)
+                total += value * value
+            magnitude.SetValue(i, math.sqrt(total))
         return magnitude
 
     def _render_geometry_without_scalars(self, grid):

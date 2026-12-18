@@ -25,10 +25,15 @@ from PySide6.QtCore import Qt, QTimer
 from ..i18n import combo_value, set_combo_value, tr
 from ..mesh_io import (
     DATA_FILE_EXTENSIONS,
+    PVD_EXTENSION,
+    PVTS_EXTENSION,
     DatasetFrame,
     XdmfTimeSeries,
+    is_pvd_file,
     load_frame,
     open_xdmf_series,
+    read_pvd_frames,
+    read_pvts_descriptor,
     read_series_frames,
     resolve_dataset_path,
 )
@@ -47,6 +52,8 @@ class VTSDataLoaderMixin(_Base):
         if not folder or not os.path.isdir(folder):
             return False
 
+        if self._scan_pvd_files(folder) or self._scan_pvts_files(folder):
+            return True
         data_files = self._scan_series_files(folder)
         if not data_files:
             return False
@@ -79,6 +86,117 @@ class VTSDataLoaderMixin(_Base):
                 return paths[0]
 
         return [newest(paths) for paths in candidates.values()]
+
+    @staticmethod
+    def _scan_files_with_extension(folder: str, extension: str) -> list[str]:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return []
+        matched: list[str] = []
+        for name in names:
+            if not name.lower().endswith(extension):
+                continue
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                matched.append(path)
+        return sorted(matched, key=lambda path: os.path.basename(path).casefold())
+
+    @staticmethod
+    def _scan_pvd_files(folder: str) -> list[str]:
+        """Return the ParaView ``.pvd`` collection files in ``folder``."""
+        return VTSDataLoaderMixin._scan_files_with_extension(folder, PVD_EXTENSION)
+
+    @staticmethod
+    def _scan_pvts_files(folder: str) -> list[str]:
+        """Return the VTK parallel ``.pvts`` descriptors in ``folder``."""
+        return VTSDataLoaderMixin._scan_files_with_extension(
+            folder, PVTS_EXTENSION
+        )
+
+    def _collect_embedded_piece_paths(
+        self, pvd_files: list[str], pvts_files: list[str]
+    ) -> set[str]:
+        """Paths that are pieces of a .pvd group or .pvts descriptor."""
+        excluded: set[str] = set()
+        for pvd_path in pvd_files:
+            for frame in read_pvd_frames(pvd_path):
+                for part in frame.parts:
+                    excluded.add(os.path.normcase(os.path.normpath(part)))
+        for pvts_path in pvts_files:
+            descriptor = read_pvts_descriptor(pvts_path)
+            if descriptor is None:
+                continue
+            _whole_extent, pieces = descriptor
+            for _extent, piece_path in pieces:
+                excluded.add(os.path.normcase(os.path.normpath(piece_path)))
+        return excluded
+
+    def _scan_folder_candidates(self, folder: str) -> list[tuple[str, str, str]]:
+        """Return selectable open targets as ``(kind, value, label)``.
+
+        ``kind`` is ``"pvd"`` (``value`` is the collection path),
+        ``"pvts_series"`` or ``"series"`` (``value`` is the file-name prefix).
+        """
+        candidates: list[tuple[str, str, str]] = []
+        pvd_files = self._scan_pvd_files(folder)
+        for pvd_path in pvd_files:
+            name = os.path.basename(pvd_path)
+            candidates.append(
+                ("pvd", pvd_path, tr("vts.candidate.pvd", name=name))
+            )
+
+        pvts_files = self._scan_pvts_files(folder)
+        pvts_counts: dict[str, int] = {}
+        for pvts_path in pvts_files:
+            prefix = self._extract_series_prefix(
+                os.path.basename(pvts_path), (PVTS_EXTENSION,)
+            )
+            if prefix is None:
+                continue
+            pvts_counts[prefix] = pvts_counts.get(prefix, 0) + 1
+        for prefix in sorted(pvts_counts):
+            candidates.append(
+                (
+                    "pvts_series",
+                    prefix,
+                    tr(
+                        "vts.candidate.pvts",
+                        name=prefix,
+                        count=pvts_counts[prefix],
+                    ),
+                )
+            )
+
+        excluded = self._collect_embedded_piece_paths(pvd_files, pvts_files)
+        prefix_counts: dict[str, int] = {}
+        for file_path in self._scan_series_files(folder):
+            if os.path.normcase(os.path.normpath(file_path)) in excluded:
+                continue
+            prefix = self._extract_series_prefix(os.path.basename(file_path))
+            if prefix is None:
+                continue
+            prefix_counts[prefix] = prefix_counts.get(prefix, 0) + 1
+        for prefix in sorted(prefix_counts):
+            candidates.append(
+                (
+                    "series",
+                    prefix,
+                    tr(
+                        "vts.candidate.series",
+                        name=prefix,
+                        count=prefix_counts[prefix],
+                    ),
+                )
+            )
+        return candidates
+
+    def _load_folder_candidate(self, folder: str, kind: str, value: str) -> bool:
+        if kind == "pvd":
+            return self._load_pvd_file(value)
+        if kind == "pvts_series":
+            return self._load_pvts_series(folder, value)
+        return self.load_vts_from_folder(folder, value)
 
     def prepare_vts_folder(self, folder: str) -> None:
         """Store a folder for deferred loading when the VTS tab is opened."""
@@ -133,8 +251,10 @@ class VTSDataLoaderMixin(_Base):
     # Detect series
     # =====================================================
     def _load_vts_from_folder_or_series(self, folder: str) -> bool:
+        pvd_files = self._scan_pvd_files(folder)
+        pvts_files = self._scan_pvts_files(folder)
         data_files = self._scan_series_files(folder)
-        if not data_files:
+        if not pvd_files and not pvts_files and not data_files:
             QMessageBox.warning(
                 cast(QWidget, self),
                 tr("vts.dialog.no_files.title"),
@@ -142,13 +262,8 @@ class VTSDataLoaderMixin(_Base):
             )
             return False
 
-        prefixes = set()
-        for f in data_files:
-            prefix = self._extract_series_prefix(os.path.basename(f))
-            if prefix is not None:
-                prefixes.add(prefix)
-
-        if not prefixes:
+        candidates = self._scan_folder_candidates(folder)
+        if not candidates:
             QMessageBox.warning(
                 cast(QWidget, self),
                 tr("vts.dialog.no_series.title"),
@@ -156,21 +271,31 @@ class VTSDataLoaderMixin(_Base):
             )
             return False
 
-        prefixes = sorted(prefixes)
+        # 单一可选项（只有一个 .pvd 或只有一个序列）时不弹窗，直接加载
+        if len(candidates) == 1:
+            kind, value, _label = candidates[0]
+            return self._load_folder_candidate(folder, kind, value)
 
-        # 单一序列时不弹窗，直接加载
-        if len(prefixes) == 1:
-            return self.load_vts_from_folder(folder, prefixes[0])
+        # 多个可选项（多个 .pvd / 多个序列 / 两者共存）→ 弹窗选择
+        selected = self._choose_folder_candidate(candidates)
+        if selected is None:
+            return False
+        kind, value = selected
+        return self._load_folder_candidate(folder, kind, value)
 
-        # Multiple series → dialog
+    def _choose_folder_candidate(
+        self, candidates: list[tuple[str, str, str]]
+    ) -> tuple[str, str] | None:
+        """Ask the user which .pvd / .vts series to open; None if cancelled."""
         dialog = QDialog(cast(QWidget, self))
-        dialog.setWindowTitle(tr("vts.select_series.title"))
+        dialog.setWindowTitle(tr("vts.select_dataset.title"))
 
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(tr("vts.select_series.body")))
+        layout.addWidget(QLabel(tr("vts.select_dataset.body")))
 
         combo = QComboBox()
-        combo.addItems(prefixes)
+        for kind, value, label in candidates:
+            combo.addItem(label, (kind, value))
         layout.addWidget(combo)
 
         btns = QHBoxLayout()
@@ -184,8 +309,11 @@ class VTSDataLoaderMixin(_Base):
         cancel_btn.clicked.connect(dialog.reject)
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            return self.load_vts_from_folder(folder, combo.currentText())
-        return False
+            data = combo.currentData()
+            if data is not None:
+                kind, value = data
+                return str(kind), str(value)
+        return None
 
     # =====================================================
     # Folder load (.vts series / XDMF files written per step)
@@ -226,7 +354,7 @@ class VTSDataLoaderMixin(_Base):
     # File load (XDMF temporal collection → whole time series)
     # =====================================================
     def load_result_file(self, path: str) -> bool:
-        """Load one result file; a temporal XDMF becomes a full time series."""
+        """Load one result file; a temporal collection becomes a full series."""
         resolved = resolve_dataset_path(path)
         if resolved is None:
             QMessageBox.warning(
@@ -235,6 +363,9 @@ class VTSDataLoaderMixin(_Base):
                 tr("vts.dialog.no_files.body"),
             )
             return False
+
+        if is_pvd_file(resolved):
+            return self._load_pvd_file(resolved)
 
         if os.path.splitext(resolved)[1].lower() == ".vts":
             # .vts 以文件夹内的编号序列为单位，与双击文件浏览器的行为一致
@@ -249,6 +380,71 @@ class VTSDataLoaderMixin(_Base):
         return self._load_series_frames(
             [DatasetFrame(resolved)], time_mode=False, auto_update_visible=False
         )
+
+    def _load_pvd_file(self, path: str) -> bool:
+        """Load a ParaView PVD collection as a complete time series."""
+        frames = read_pvd_frames(path)
+        if not frames:
+            QMessageBox.warning(
+                cast(QWidget, self),
+                tr("vts.dialog.no_files.title"),
+                tr("vts.dialog.pvd_empty"),
+            )
+            return False
+        self.xdmf_series = None
+        self.vts_folder = None
+        self.vts_prefix = None
+        self.pause_auto_update()
+        self.auto_update_checkbox.blockSignals(True)
+        self.auto_update_checkbox.setChecked(False)
+        self.auto_update_checkbox.blockSignals(False)
+        self.auto_update_checkbox.setEnabled(False)
+        if not self._load_series_frames(frames, time_mode=True):
+            return False
+        self.playback_status_label.setText(
+            tr("vts.status.loaded", name=os.path.basename(path))
+        )
+        self._pending_vts_folder = None
+        return True
+
+    def _load_pvts_series(self, folder: str, prefix: str) -> bool:
+        """Load a numbered series of ``.pvts`` parallel descriptors."""
+        files = [
+            path
+            for path in self._scan_pvts_files(folder)
+            if os.path.basename(path).startswith(prefix)
+        ]
+
+        def extract_index(path):
+            base = os.path.splitext(os.path.basename(path))[0]
+            suffix = base[len(prefix) :]
+            digits = "".join(c for c in suffix if c.isdigit())
+            return int(digits) if digits else float("inf")
+
+        files.sort(key=extract_index)
+        if not files:
+            QMessageBox.warning(
+                cast(QWidget, self),
+                tr("vts.dialog.no_files.title"),
+                tr("vts.dialog.no_matching_files"),
+            )
+            return False
+        self.xdmf_series = None
+        self.vts_folder = None
+        self.vts_prefix = None
+        self.pause_auto_update()
+        self.auto_update_checkbox.blockSignals(True)
+        self.auto_update_checkbox.setChecked(False)
+        self.auto_update_checkbox.blockSignals(False)
+        self.auto_update_checkbox.setEnabled(False)
+        frames = [DatasetFrame(path) for path in files]
+        if not self._load_series_frames(frames, time_mode=True):
+            return False
+        self.playback_status_label.setText(
+            tr("vts.status.loaded", name=os.path.basename(files[0]))
+        )
+        self._pending_vts_folder = None
+        return True
 
     def _load_xdmf_series(self, series: XdmfTimeSeries) -> bool:
         """Show a temporal XDMF file as a time series (frame slider + play)."""
@@ -288,6 +484,7 @@ class VTSDataLoaderMixin(_Base):
         self._pending_vts_folder = None
         self.current_data = None
         self._boundary_extract_filter = None
+        self._warp_filter = None
         self.should_reset_camera_on_load = True
 
         # Clear selection controls
@@ -297,6 +494,7 @@ class VTSDataLoaderMixin(_Base):
         self.field_combo.blockSignals(True)
         self.field_combo.clear()
         self.field_combo.blockSignals(False)
+        self._populate_warp_combo()
         self.time_slider.setRange(0, 0)
         self.time_spin.setRange(0, 0)
         self.time_label.setText("")
@@ -307,6 +505,9 @@ class VTSDataLoaderMixin(_Base):
         self.plot_line_checkbox.setChecked(False)
         self.plot_line_checkbox.blockSignals(False)
         self.plot_line_checkbox.setVisible(False)
+        self.show_with_boundary_checkbox.blockSignals(True)
+        self.show_with_boundary_checkbox.setChecked(False)
+        self.show_with_boundary_checkbox.blockSignals(False)
         self.display_group.setVisible(False)
         self._update_playback_ui_enabled(True)
         self.playback_status_label.setText(tr("vts.status.no_data_loaded"))
@@ -790,6 +991,10 @@ class VTSDataLoaderMixin(_Base):
         self.field_selection = None
         self.colormap_selection = "Cool-Warm"
         self._boundary_extract_filter = None
+        self._warp_filter = None
+        self.warp_combo.blockSignals(True)
+        set_combo_value(self.warp_combo, "")
+        self.warp_combo.blockSignals(False)
         self._create_lookup_table(self.colormap_selection, (0.0, 1.0))
         self.update_colormap_preview()
         self.auto_range_enabled = True
@@ -800,7 +1005,7 @@ class VTSDataLoaderMixin(_Base):
         self.show_with_boundary = False
         self.glyph_enabled = False
         self.plot_line_enabled = False
-        self.show_with_boundary_checkbox.setChecked(True)
+        self.show_with_boundary_checkbox.setChecked(False)
         self.auto_range_checkbox.setChecked(True)
         set_combo_value(self.bg_color_combo, "Light Gray")
         self.auto_update_interval_combo.setCurrentText("0.5s")
@@ -828,7 +1033,7 @@ class VTSDataLoaderMixin(_Base):
         self.glyph_filter.SetInputData(self.current_data)
         self.renderer.AddActor(self.glyph_actor)
 
-    def _extract_series_prefix(self, filename):
+    def _extract_series_prefix(self, filename, allowed_extensions=None):
         """
         从文件名（不含路径）中提取系列前缀，支持 .vts 与 .xdmf。
         示例:
@@ -839,7 +1044,12 @@ class VTSDataLoaderMixin(_Base):
             "test.xdmf"                      → "test" （无数字则保留原名）
         """
         base, extension = os.path.splitext(filename)
-        if extension.lower() not in DATA_FILE_EXTENSIONS:
+        allowed = (
+            DATA_FILE_EXTENSIONS
+            if allowed_extensions is None
+            else allowed_extensions
+        )
+        if extension.lower() not in allowed:
             return None
         # 从末尾移除连续数字
         i = len(base) - 1
@@ -856,13 +1066,13 @@ class VTSDataLoaderMixin(_Base):
         self.file_combo.setEnabled(enabled)
 
     def populate_field_combos(self):
-        # 1. 保存当前选中的字段名（实际 name，不是带 [S]/[V] 的 display_name）
+        # 1. 保存当前选中的字段名（实际 name，不是带 [S]/[V]/[T] 的 display_name）
         current_name = None
         if self.field_combo.count() > 0:
             current_text = self.field_combo.currentText()
-            # 尝试从 "[S] Temperature" 提取 "Temperature"
-            if current_text.startswith("[S] ") or current_text.startswith("[V] "):
-                current_name = current_text[4:]  # 跳过前缀 "[X] "
+            # 尝试从 "[S] Temperature" / "[V] ..." / "[T] ..." 提取真实字段名
+            if current_text[:4] in ("[S] ", "[V] ", "[T] "):
+                current_name = current_text[4:]
             else:
                 current_name = current_text  # 兜底（比如 "(No fields)"）
 
@@ -872,6 +1082,8 @@ class VTSDataLoaderMixin(_Base):
 
         data = self.current_data
         if data is None:
+            self.field_combo.blockSignals(False)
+            self._populate_warp_combo()
             return
         point_data = data.GetPointData()
         fields = []  # 每项: (display_name, name, type)
@@ -885,9 +1097,12 @@ class VTSDataLoaderMixin(_Base):
                 fields.append((f"[S] {name}", name, "scalar"))
             elif comps == 3:
                 fields.append((f"[V] {name}", name, "vector"))
+            elif comps == 9:
+                fields.append((f"[T] {name}", name, "tensor"))
 
-        # 排序：标量在前，向量在后；同类型按名称排序
-        fields.sort(key=lambda x: (x[2] != "scalar", x[1]))
+        # 排序：标量在前，向量次之，张量在后；同类型按名称排序
+        kind_order = {"scalar": 0, "vector": 1, "tensor": 2}
+        fields.sort(key=lambda x: (kind_order.get(x[2], 99), x[1]))
 
         # 3. 添加到 combo
         name_to_index = {}
@@ -905,6 +1120,36 @@ class VTSDataLoaderMixin(_Base):
         else:
             self.field_combo.addItem(tr("vts.no_fields"), "__NO_FIELDS__")
         self.field_combo.blockSignals(False)
+        self._populate_warp_combo()
+
+    def _populate_warp_combo(self) -> None:
+        """Fill the Warp-By-Vector combo with the current 3-component fields.
+
+        The first entry is always the localized "None" choice; when the
+        dataset has no [V] fields the combo contains only that entry.
+        """
+        combo = getattr(self, "warp_combo", None)
+        if combo is None:
+            return
+        previous = combo_value(combo) if combo.count() > 0 else ""
+        vector_names: list[str] = []
+        data = self.current_data
+        if data is not None:
+            point_data = data.GetPointData()
+            if point_data is not None:
+                for i in range(point_data.GetNumberOfArrays()):
+                    arr = point_data.GetArray(i)
+                    name = arr.GetName() if arr is not None else None
+                    if name and arr.GetNumberOfComponents() == 3:
+                        vector_names.append(name)
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(tr("vts.warp_none"), "")
+        for name in sorted(vector_names):
+            combo.addItem(f"[V] {name}", name)
+        index = combo.findData(previous) if previous else 0
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
 
     def _update_current_state_snapshot(self):
         """从当前控件读取值，更新状态快照（供后续恢复用）"""
@@ -952,15 +1197,11 @@ class VTSDataLoaderMixin(_Base):
 
     def _save_scroll_position(self):
         """保存当前滚动位置"""
-        if hasattr(self, "control_scroll_area"):
-            vbar = self.control_scroll_area.verticalScrollBar()
-            self._saved_scroll_pos = vbar.value() if vbar else 0
-        else:
-            self._saved_scroll_pos = 0
+        scroll_bar = self._control_vertical_scroll_bar()
+        self._saved_scroll_pos = scroll_bar.value() if scroll_bar is not None else 0
 
     def _restore_scroll_position(self):
         """恢复滚动位置"""
-        if hasattr(self, "control_scroll_area"):
-            vbar = self.control_scroll_area.verticalScrollBar()
-            if vbar:
-                vbar.setValue(self._saved_scroll_pos)
+        scroll_bar = self._control_vertical_scroll_bar()
+        if scroll_bar is not None:
+            scroll_bar.setValue(getattr(self, "_saved_scroll_pos", 0))

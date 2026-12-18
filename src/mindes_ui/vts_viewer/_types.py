@@ -104,6 +104,7 @@ class VTSViewerProtocol(Protocol):
     opacity_slider: QSlider
     opacity_value_label: QLabel
     show_with_boundary_checkbox: QCheckBox
+    warp_combo: QComboBox
     plot_line_checkbox: QCheckBox
     line_endpoint_group: QGroupBox
     line_style_group: QGroupBox
@@ -124,6 +125,7 @@ class VTSViewerProtocol(Protocol):
     show_bounds_checkbox: QCheckBox
     show_colorbar_checkbox: QCheckBox
     control_scroll_area: QScrollArea
+    _saved_scroll_pos: int
     color_arrows_by_mag_checkbox: QCheckBox
     scroll: Any  # QScrollArea — conflicts with QWidget.scroll(int,int) method
     set_line_btn: QPushButton
@@ -191,6 +193,7 @@ class VTSViewerProtocol(Protocol):
     plane: vtk.vtkPlane
     lut: vtk.vtkLookupTable
     _boundary_extract_filter: vtk.vtkAlgorithm | None
+    _warp_filter: vtk.vtkWarpVector | None
     _current_colormap: str | None
     _current_lut_range: tuple[float, float] | None
     _is_surface_render_new: bool
@@ -215,6 +218,7 @@ class VTSViewerProtocol(Protocol):
     on_field_selection_changed: Callable[..., None]
     update_colormap_preview: Callable[..., None]
     on_vis_mode_changed: Callable[..., None]
+    on_warp_vector_changed: Callable[..., None]
     on_clip_axis_changed: Callable[..., None]
     pick_arrow_color: Callable[..., None]
     on_glyph_color_mode_changed: Callable[..., None]
@@ -231,6 +235,7 @@ class VTSViewerProtocol(Protocol):
     activate_pending_vts_load: Callable[..., None]
     load_vts_from_folder: Callable[..., bool]
     populate_field_combos: Callable[..., None]
+    _populate_warp_combo: Callable[..., None]
     _reset_series_state: Callable[..., None]
     _update_current_state_snapshot: Callable[..., None]
     refresh_plot_over_line_for_current_data: Callable[..., None]
@@ -242,6 +247,7 @@ class VTSViewerProtocol(Protocol):
     update_range_inputs: Callable[..., None]
     _create_lookup_table: Callable[..., None]
     _disable_all_interactive_controls: Callable[..., None]
+    _control_vertical_scroll_bar: Callable[..., Any]
     update_visualization: Callable[..., None]
     compute_magnitude_array: Callable[..., Any]  # returns vtkFloatArray | None
     array_magnitude_name: Callable[..., str]

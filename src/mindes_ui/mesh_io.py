@@ -1,11 +1,16 @@
 """Dataset loading helpers shared by the result viewer and the VTS plotter.
 
-Two output layouts are supported:
+Supported output layouts:
 
 * ``.vts``: one file per time step, usually grouped in a result folder.
 * ``.xdmf``: an XML descriptor.  Besides single grids it may contain a
   *temporal collection* whose time steps share one HDF5 heavy-data file
   (``.h5``/``.hdf5``).  Such a file is opened as a whole time series.
+* ``.pvd``: a ParaView time collection.  Its entries may point at single
+  ``.vts`` files, at ``.pvts`` parallel descriptors (layout A), or list
+  several ``part`` piece ``.vts`` files per timestep (layout B).
+* ``.pvts``: VTK parallel structured grid descriptor; its piece ``.vts``
+  files are merged into one global structured grid.
 
 XDMF support comes from VTK itself (``vtkXdmfReader``), which resolves the
 HDF5 references internally.  No additional HDF5 Python binding is required.
@@ -18,6 +23,7 @@ import threading
 from dataclasses import dataclass
 from functools import lru_cache
 
+import numpy as np
 import vtk
 from defusedxml import ElementTree as DefusedElementTree
 from defusedxml.common import DefusedXmlException
@@ -34,6 +40,12 @@ XDMF_EXTENSIONS: tuple[str, ...] = (".xdmf", ".xdmf2", ".xmf")
 #: Heavy data files that are only usable through a matching XDMF descriptor.
 HDF5_EXTENSIONS: tuple[str, ...] = (".h5", ".hdf5")
 
+#: ParaView collection descriptor pointing at dataset files / time steps.
+PVD_EXTENSION: str = ".pvd"
+
+#: VTK parallel XML StructuredGrid descriptor referencing piece ``.vts`` files.
+PVTS_EXTENSION: str = ".pvts"
+
 
 @dataclass(frozen=True)
 class DatasetFrame:
@@ -41,11 +53,14 @@ class DatasetFrame:
 
     ``step_index`` is set for time steps stored inside a single temporal XDMF
     file; ``time_value`` carries the physical time of that step if declared.
+    ``parts`` lists parallel piece files (or ``.pvts`` descriptors) that must
+    be merged into one dataset; it is empty for a single-file frame.
     """
 
     path: str
     step_index: int | None = None
     time_value: float | None = None
+    parts: tuple[str, ...] = ()
 
     @property
     def label(self) -> str:
@@ -65,6 +80,16 @@ def file_extension(path: str) -> str:
 def is_data_file(path: str) -> bool:
     """Return ``True`` when ``path`` is a dataset file the viewer can render."""
     return file_extension(path) in DATA_FILE_EXTENSIONS
+
+
+def is_pvd_file(path: str) -> bool:
+    """Return ``True`` when ``path`` is a ParaView ``.pvd`` collection."""
+    return file_extension(path) == PVD_EXTENSION
+
+
+def is_pvts_file(path: str) -> bool:
+    """Return ``True`` when ``path`` is a VTK parallel structured descriptor."""
+    return file_extension(path) == PVTS_EXTENSION
 
 
 def is_hdf5_file(path: str) -> bool:
@@ -96,7 +121,7 @@ def resolve_dataset_path(path: str) -> str | None:
     """
     if is_hdf5_file(path):
         return find_xdmf_for_hdf5(path)
-    if is_data_file(path):
+    if is_data_file(path) or is_pvd_file(path) or is_pvts_file(path):
         return path
     return None
 
@@ -104,12 +129,15 @@ def resolve_dataset_path(path: str) -> str | None:
 def read_series_frames(path: str) -> list[DatasetFrame]:
     """Build the frame list for one selected result file.
 
-    A temporal XDMF file expands into one frame per time step; every other
+    A temporal XDMF file expands into one frame per time step, a PVD
+    collection expands into one frame per ``DataSet`` entry, and every other
     file (including ``.vts``) yields a single frame.
     """
     resolved = resolve_dataset_path(path)
     if resolved is None:
         return []
+    if is_pvd_file(resolved):
+        return read_pvd_frames(resolved)
     series = open_xdmf_series(resolved)
     if series is not None:
         return list(series.frames)
@@ -117,7 +145,15 @@ def read_series_frames(path: str) -> list[DatasetFrame]:
 
 
 def load_frame(frame: DatasetFrame) -> vtk.vtkDataSet | None:
-    """Load a single frame, resolving time steps inside temporal XDMF files."""
+    """Load a single frame, resolving parallel parts and XDMF time steps."""
+    if len(frame.parts) > 1:
+        data = _load_parallel_parts(frame.parts)
+        if data is None:
+            return None
+        _restore_vector_arrays(data)
+        if data.GetNumberOfPoints() == 0:
+            return None
+        return data
     if frame.step_index is None:
         return load_dataset(frame.path)
     series = open_xdmf_series(frame.path)
@@ -172,6 +208,377 @@ def _open_xdmf_series_cached(path: str, mtime_ns: int) -> "XdmfTimeSeries | None
     if len(time_steps) < 2:
         return None
     return XdmfTimeSeries(path, time_steps)
+
+
+@lru_cache(maxsize=16)
+def _pvd_text(path: str, mtime_ns: int) -> str:
+    return _xdmf_text(path, mtime_ns)
+
+
+def _pvd_root(path: str):
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+    text = _pvd_text(path, mtime_ns)
+    if not text:
+        return None
+    try:
+        return DefusedElementTree.fromstring(
+            text, forbid_entities=True, forbid_external=True
+        )
+    except (DefusedElementTree.ParseError, DefusedXmlException):
+        return None
+
+
+def _optional_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def read_pvd_frames(path: str) -> list[DatasetFrame]:
+    """Build time frames for a ParaView ``.pvd`` collection file.
+
+    Entries sharing the same ``timestep`` are grouped into one frame.  When a
+    timestep lists several ``part`` entries (layout B: ``.pvd`` pointing at
+    piece ``.vts`` files) the frame keeps all files in ``DatasetFrame.parts``
+    so the loader merges them.  A single entry per timestep is a normal
+    one-file frame whose file may also be a ``.pvts`` descriptor (layout A).
+    Entries whose files do not exist are skipped.
+    """
+    root = _pvd_root(path)
+    if root is None:
+        return []
+    base_dir = os.path.dirname(os.path.abspath(path))
+
+    # Group entries by timestep; entries without a usable timestep each get
+    # their own frame (legacy behaviour).
+    groups: dict[tuple, list[tuple[float, int, str]]] = {}
+    for order, element in enumerate(root.iter()):
+        if _local_name(element.tag) != "DataSet":
+            continue
+        file_name = (element.get("file") or "").strip()
+        if not file_name:
+            continue
+        dataset_path = os.path.normpath(os.path.join(base_dir, file_name))
+        if not os.path.isfile(dataset_path):
+            continue
+        time_value = _optional_float(element.get("timestep"))
+        part_value = _optional_float(element.get("part"))
+        part_sort = part_value if part_value is not None else float("inf")
+        group_key: tuple = (
+            ("time", time_value) if time_value is not None else ("single", order)
+        )
+        groups.setdefault(group_key, []).append((part_sort, order, dataset_path))
+
+    def group_sort_key(item):
+        key = item[0]
+        if key[0] == "time":
+            return (0, key[1])
+        return (1, key[1])
+
+    frames: list[DatasetFrame] = []
+    for group_key, items in sorted(groups.items(), key=group_sort_key):
+        items.sort(key=lambda item: (item[0], item[1]))
+        paths = tuple(item[2] for item in items)
+        time_value = group_key[1] if group_key[0] == "time" else None
+        if len(paths) == 1:
+            frames.append(DatasetFrame(paths[0], time_value=time_value))
+        else:
+            frames.append(
+                DatasetFrame(paths[0], time_value=time_value, parts=paths)
+            )
+    return frames
+
+
+# =====================================================
+# Parallel structured output (.pvts / multi-part .pvd)
+# =====================================================
+
+
+def _parse_extent(text: str | None) -> tuple[int, int, int, int, int, int] | None:
+    if not text:
+        return None
+    try:
+        values = tuple(int(value) for value in text.split())
+    except ValueError:
+        return None
+    return values if len(values) == 6 else None
+
+
+def _extent_dims(
+    extent: tuple[int, int, int, int, int, int],
+) -> tuple[int, int, int]:
+    i0, i1, j0, j1, k0, k1 = extent
+    return i1 - i0 + 1, j1 - j0 + 1, k1 - k0 + 1
+
+
+def _cell_axis_size(dim: int) -> int:
+    """Cells along one structured axis (VTK treats a dim of 1 as one layer)."""
+    return dim - 1 if dim > 1 else 1
+
+
+def _cell_slice(p0: int, p1: int, g0: int, g1: int) -> slice:
+    if g1 - g0 + 1 > 1:
+        return slice(p0 - g0, p1 - g0)
+    return slice(0, 1)
+
+
+def read_pvts_descriptor(
+    path: str,
+) -> tuple[
+    tuple[int, int, int, int, int, int] | None,
+    list[tuple[tuple[int, int, int, int, int, int] | None, str]],
+] | None:
+    """Parse a ``.pvts`` descriptor into ``(whole_extent, pieces)``.
+
+    ``pieces`` contains ``(declared_extent, piece_path)`` pairs in document
+    order.  Returns ``None`` when the XML is unreadable or references no
+    existing piece files.
+    """
+    root = _pvd_root(path)
+    if root is None:
+        return None
+    whole_extent = None
+    for element in root.iter():
+        extent = _parse_extent(element.get("WholeExtent"))
+        if extent is not None:
+            whole_extent = extent
+            break
+    base_dir = os.path.dirname(os.path.abspath(path))
+    pieces: list[tuple[tuple[int, int, int, int, int, int] | None, str]] = []
+    for element in root.iter():
+        if _local_name(element.tag) != "Piece":
+            continue
+        source = (element.get("Source") or element.get("source") or "").strip()
+        if not source:
+            continue
+        piece_path = os.path.normpath(os.path.join(base_dir, source))
+        if not os.path.isfile(piece_path):
+            return None
+        pieces.append((_parse_extent(element.get("Extent")), piece_path))
+    if not pieces:
+        return None
+    return whole_extent, pieces
+
+
+def _is_ghost_array(name: str) -> bool:
+    return name == "vtkGhostType"
+
+
+def merge_aligned_structured_pieces(
+    pieces: list[vtk.vtkDataSet],
+) -> vtk.vtkStructuredGrid | None:
+    """Merge aligned structured pieces into one global ``vtkStructuredGrid``.
+
+    Pieces must cover the global structured grid by cells exactly once
+    (adjacent partitions may share a boundary point layer), use global point
+    coordinates and carry identical point-data arrays.  Returns ``None`` when
+    the pieces cannot be merged safely (gaps, cell overlap, ghost data,
+    mismatched arrays, or disagreeing shared boundary values).
+    """
+    if not pieces:
+        return None
+    if len(pieces) == 1:
+        only = pieces[0]
+        return only if isinstance(only, vtk.vtkStructuredGrid) else None
+
+    extents: list[tuple[int, int, int, int, int, int]] = []
+    for piece in pieces:
+        if not isinstance(piece, vtk.vtkStructuredGrid):
+            return None
+        extent = tuple(int(value) for value in piece.GetExtent())
+        if len(extent) != 6:
+            return None
+        dims = _extent_dims(extent)
+        if min(dims) <= 0:
+            return None
+        if piece.GetNumberOfPoints() != dims[0] * dims[1] * dims[2]:
+            return None
+        for attributes in (piece.GetPointData(), piece.GetCellData()):
+            if attributes is None:
+                continue
+            ghost = attributes.GetArray("vtkGhostType")
+            if ghost is not None and bool(vtk_to_numpy(ghost).any()):
+                return None
+        extents.append(extent)
+
+    gi0 = min(e[0] for e in extents)
+    gi1 = max(e[1] for e in extents)
+    gj0 = min(e[2] for e in extents)
+    gj1 = max(e[3] for e in extents)
+    gk0 = min(e[4] for e in extents)
+    gk1 = max(e[5] for e in extents)
+    gnx, gny, gnz = gi1 - gi0 + 1, gj1 - gj0 + 1, gk1 - gk0 + 1
+    if min(gnx, gny, gnz) <= 0:
+        return None
+
+    # Cell-space coverage: each global cell belongs to exactly one piece.
+    cover = np.zeros(
+        (
+            _cell_axis_size(gnz),
+            _cell_axis_size(gny),
+            _cell_axis_size(gnx),
+        ),
+        dtype=np.int32,
+    )
+    for i0, i1, j0, j1, k0, k1 in extents:
+        cover[
+            _cell_slice(k0, k1, gk0, gk1),
+            _cell_slice(j0, j1, gj0, gj1),
+            _cell_slice(i0, i1, gi0, gi1),
+        ] += 1
+    if (cover == 0).any() or (cover > 1).any():
+        return None
+
+    # Point-data arrays must match across pieces (ignoring ghost arrays).
+    template = pieces[0].GetPointData()
+    array_meta: list[tuple[str, int, np.dtype]] = []
+    for index in range(template.GetNumberOfArrays()):
+        array = template.GetArray(index)
+        if array is None:
+            continue
+        name = array.GetName()
+        if not name or _is_ghost_array(name):
+            continue
+        components = array.GetNumberOfComponents()
+        if components < 1:
+            continue
+        dtype = np.asarray(vtk_to_numpy(array)).dtype
+        array_meta.append((name, components, dtype))
+    expected = {name: components for name, components, _dtype in array_meta}
+    for piece in pieces[1:]:
+        point_data = piece.GetPointData()
+        actual: dict[str, int] = {}
+        if point_data is not None:
+            for index in range(point_data.GetNumberOfArrays()):
+                array = point_data.GetArray(index)
+                if array is None:
+                    continue
+                name = array.GetName()
+                if not name or _is_ghost_array(name):
+                    continue
+                actual[name] = array.GetNumberOfComponents()
+        if actual != expected:
+            return None
+
+    points = np.zeros((gnz, gny, gnx, 3), dtype=np.float64)
+    arrays: dict[str, np.ndarray] = {}
+    for name, components, dtype in array_meta:
+        shape = (gnz, gny, gnx) if components == 1 else (gnz, gny, gnx, components)
+        arrays[name] = np.zeros(shape, dtype=dtype)
+    written = np.zeros((gnz, gny, gnx), dtype=bool)
+
+    for piece, (i0, i1, j0, j1, k0, k1) in zip(pieces, extents):
+        ni, nj, nk = i1 - i0 + 1, j1 - j0 + 1, k1 - k0 + 1
+        point_slice = (
+            slice(k0 - gk0, k1 - gk0 + 1),
+            slice(j0 - gj0, j1 - gj0 + 1),
+            slice(i0 - gi0, i1 - gi0 + 1),
+        )
+        local_points = np.asarray(
+            vtk_to_numpy(piece.GetPoints().GetData()), dtype=np.float64
+        ).reshape(nk, nj, ni, 3)
+        local_arrays: dict[str, np.ndarray] = {}
+        for name, components, _dtype in array_meta:
+            array = piece.GetPointData().GetArray(name)
+            if array is None:
+                return None
+            values = vtk_to_numpy(array)
+            if components == 1:
+                local_arrays[name] = values.reshape(nk, nj, ni)
+            else:
+                local_arrays[name] = values.reshape(nk, nj, ni, components)
+
+        overlap = written[point_slice]
+        if overlap.any():
+            if not np.allclose(
+                points[point_slice][overlap],
+                local_points[overlap],
+                rtol=1e-9,
+                atol=1e-9,
+                equal_nan=True,
+            ):
+                return None
+            for name in local_arrays:
+                if not np.allclose(
+                    arrays[name][point_slice][overlap],
+                    local_arrays[name][overlap],
+                    rtol=1e-9,
+                    atol=1e-9,
+                    equal_nan=True,
+                ):
+                    return None
+
+        points[point_slice] = local_points
+        for name, values in local_arrays.items():
+            arrays[name][point_slice] = values
+        written[point_slice] = True
+
+    output = vtk.vtkStructuredGrid()
+    output.SetExtent(gi0, gi1, gj0, gj1, gk0, gk1)
+    vtk_points = vtk.vtkPoints()
+    vtk_points.SetData(numpy_to_vtk(points.reshape(-1, 3), deep=True))
+    output.SetPoints(vtk_points)
+    point_data = output.GetPointData()
+    for name, components, _dtype in array_meta:
+        values = arrays[name]
+        flat = (
+            values.reshape(-1)
+            if components == 1
+            else values.reshape(-1, components)
+        )
+        vtk_array = numpy_to_vtk(np.ascontiguousarray(flat), deep=True)
+        vtk_array.SetName(name)
+        point_data.AddArray(vtk_array)
+    return output
+
+
+def _load_parallel_parts(paths: tuple[str, ...]) -> vtk.vtkDataSet | None:
+    pieces: list[vtk.vtkDataSet] = []
+    for path in paths:
+        data = _load_pvts_dataset(path) if is_pvts_file(path) else load_dataset(path)
+        if data is None:
+            return None
+        pieces.append(data)
+    if len(pieces) == 1:
+        return pieces[0]
+    return merge_aligned_structured_pieces(pieces)
+
+
+def _load_pvts_dataset(path: str) -> vtk.vtkDataSet | None:
+    """Read a ``.pvts`` descriptor and merge its pieces into one dataset."""
+    descriptor = read_pvts_descriptor(path)
+    if descriptor is None:
+        return None
+    whole_extent, piece_infos = descriptor
+    pieces: list[vtk.vtkDataSet] = []
+    for declared_extent, piece_path in piece_infos:
+        if file_extension(piece_path) in XDMF_EXTENSIONS:
+            piece = _load_xdmf_dataset(piece_path)
+        else:
+            piece = _load_vts_dataset(piece_path)
+        if piece is None or not isinstance(piece, vtk.vtkStructuredGrid):
+            return None
+        if declared_extent is not None:
+            actual_extent = tuple(int(value) for value in piece.GetExtent())
+            if _extent_dims(actual_extent) != _extent_dims(declared_extent):
+                return None
+            # Reposition locally indexed pieces using the descriptor extent.
+            piece.SetExtent(*declared_extent)
+        pieces.append(piece)
+    merged = merge_aligned_structured_pieces(pieces)
+    if merged is None:
+        return None
+    if whole_extent is not None:
+        merged_extent = tuple(int(value) for value in merged.GetExtent())
+        if merged_extent != whole_extent:
+            return None
+    return merged
 
 
 class XdmfTimeSeries:
@@ -283,7 +690,12 @@ def load_dataset(path: str) -> vtk.vtkDataSet | None:
     resolved = resolve_dataset_path(path)
     if resolved is None:
         return None
-    if file_extension(resolved) in XDMF_EXTENSIONS:
+    if is_pvd_file(resolved):
+        # A PVD collection is a list of time steps, not a single dataset.
+        return None
+    if is_pvts_file(resolved):
+        data = _load_pvts_dataset(resolved)
+    elif file_extension(resolved) in XDMF_EXTENSIONS:
         data = _load_xdmf_dataset(resolved)
     else:
         data = _load_vts_dataset(resolved)

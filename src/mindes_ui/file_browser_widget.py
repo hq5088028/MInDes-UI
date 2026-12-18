@@ -29,6 +29,20 @@ ALLOWED_EXTENSIONS = {
     ".dat",
     ".txt",
     ".vts",
+    ".pvd",
+    ".pvts",
+    ".xdmf",
+    ".xdmf2",
+    ".xmf",
+    ".h5",
+    ".hdf5",
+}
+
+# 可以直接送入结果查看器的数据文件扩展名
+DATA_OPEN_EXTENSIONS = {
+    ".vts",
+    ".pvd",
+    ".pvts",
     ".xdmf",
     ".xdmf2",
     ".xmf",
@@ -255,6 +269,12 @@ class FileBrowserWidget(QWidget):
             load_log_statis_action = None
             if os.path.isdir(full_path) and not is_parent:
                 load_log_statis_action = menu.addAction(tr("browser.menu.load_log"))
+                load_vts_action = menu.addAction(tr("browser.menu.load_vts"))
+                menu.addSeparator()
+            elif (
+                item_type == "file"
+                and os.path.splitext(name)[1].lower() in DATA_OPEN_EXTENSIONS
+            ):
                 load_vts_action = menu.addAction(tr("browser.menu.load_vts"))
                 menu.addSeparator()
 

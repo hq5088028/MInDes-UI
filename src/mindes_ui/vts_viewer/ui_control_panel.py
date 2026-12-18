@@ -394,10 +394,22 @@ class ControlPanelMixin(_Base):
         op_layout.addWidget(self.opacity_value_label)
         playback_layout.addLayout(op_layout)
 
-        # With boundary
+        # With boundary (unchecked by default: hide the solver boundary layer)
         self.show_with_boundary_checkbox: QCheckBox = QCheckBox(tr("vts.with_boundary"))
-        self.show_with_boundary_checkbox.setChecked(True)
+        self.show_with_boundary_checkbox.setChecked(False)
         playback_layout.addWidget(self.show_with_boundary_checkbox)
+
+        # Warp by vector
+        warp_layout = QHBoxLayout()
+        warp_layout.addWidget(QLabel(tr("vts.warp_by_vector")))
+        self.warp_combo: QComboBox = QComboBox()
+        self.warp_combo.addItem(tr("vts.warp_none"), "")
+        self.warp_combo.currentIndexChanged.connect(self.on_warp_vector_changed)
+        self.warp_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        warp_layout.addWidget(self.warp_combo)
+        playback_layout.addLayout(warp_layout)
 
         self.playback_group.setLayout(playback_layout)
         self.playback_group.setVisible(False)
@@ -566,6 +578,9 @@ class ControlPanelMixin(_Base):
         # 禁用水平滚动条（只保留垂直）
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        # Keep the protocol name in sync with the real scroll area so that
+        # scroll save/restore helpers operate on the visible panel.
+        self.control_scroll_area = self.scroll
 
         return self.scroll
 
@@ -607,6 +622,12 @@ class ControlPanelMixin(_Base):
         self.clip_group.setVisible(mode == "Clip")
         self.contour_group.setVisible(mode == "Contour")
         self.glyph_group.setVisible(mode == "Vector Arrows")
+
+    def on_warp_vector_changed(self, _index: int = -1) -> None:
+        """Re-render when the Warp-By-Vector selection changes."""
+        if self.current_data is None:
+            return
+        self.update_visualization()
 
     def on_opacity_slider_changed(self, value):
         """处理透明度滑块值变化"""
@@ -729,7 +750,23 @@ class ControlPanelMixin(_Base):
         group.setVisible(False)  # 初始隐藏
         return group
 
+    def _control_vertical_scroll_bar(self):
+        """Return the control panel's vertical scroll bar when available."""
+        for attr in ("control_scroll_area", "scroll"):
+            area = getattr(self, attr, None)
+            if area is not None:
+                bar = area.verticalScrollBar()
+                if bar is not None:
+                    return bar
+        return None
+
     def _disable_all_interactive_controls(self, disable=True):
+        # Disabling the focused child (e.g. the Play button or Auto Update
+        # checkbox) makes Qt move focus and lets QScrollArea scroll to the new
+        # focus target, which jumps the panel to the bottom. Save and restore
+        # the user's scroll position around the enable/disable toggle.
+        scroll_bar = self._control_vertical_scroll_bar()
+        scroll_position = scroll_bar.value() if scroll_bar is not None else None
         widgets = [
             self.load_btn,
             self.load_folder_btn,
@@ -755,6 +792,7 @@ class ControlPanelMixin(_Base):
             self.show_bounds_checkbox,
             self.show_colorbar_checkbox,
             self.show_with_boundary_checkbox,
+            self.warp_combo,
             self.draw_btns,
             self.play_button,
             self.stop_button,
@@ -795,6 +833,8 @@ class ControlPanelMixin(_Base):
                             w = item.widget()
                             if w is not None:
                                 w.setDisabled(disable)
+        if scroll_bar is not None and scroll_position is not None:
+            scroll_bar.setValue(scroll_position)
 
     # =====================================================
     # Colormap

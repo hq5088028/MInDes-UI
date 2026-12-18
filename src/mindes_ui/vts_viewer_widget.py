@@ -107,6 +107,7 @@ class VTSViewerWidget(
         self._current_lut_range = None
         self.lut = vtk.vtkLookupTable()
         self._boundary_extract_filter = None
+        self._warp_filter = None
         # surface
         self.surface_mapper = vtk.vtkDataSetMapper()
         self.surface_actor = vtk.vtkActor()
