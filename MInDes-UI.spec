@@ -44,8 +44,6 @@ hiddenimports = [
     'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',
     'vtkmodules.all',
     'vtkmodules.qt.QVTKRenderWindowInteractor',
-    # XDMF/HDF5 结果读取 (vtkXdmfReader)
-    'vtkmodules.vtkIOXdmf2',
     'matplotlib.backends.backend_qtagg',
     'openpyxl',
     'mindes_ui.i18n',
@@ -102,12 +100,16 @@ hiddenimports = [
     'mindes_ui.file_browser_widget',
     'mindes_ui.file_dialogs',
     'mindes_ui.log_statistics_widget',
+    'mindes_ui.mesh_io',
     'mindes_ui.plot_config',
     'mindes_ui.plot_property_dialog',
     'mindes_ui.vts_viewer_widget',
     # 运行期按需 import 的第三方模块
     'openpyxl.cell._writer',
     'openpyxl.styles',
+    'defusedxml',
+    'defusedxml.ElementTree',
+    'defusedxml.common',
 ]
 
 # ---------------------------------------------------------------------------
