@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QComboBox,
     QPlainTextEdit,
+    QLineEdit,
     QLabel,
     QMenu,
     QMessageBox,
@@ -33,13 +34,25 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import (
     QSyntaxHighlighter,
     QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
     QPainter,
     QColor,
     QFont,
     QKeySequence,
     QTextFormat,
 )
-from PySide6.QtCore import Qt, Signal, QRect, QSize, QThread, QObject, QTimer
+from PySide6.QtCore import (
+    QEvent,
+    QMimeData,
+    Qt,
+    Signal,
+    QRect,
+    QSize,
+    QThread,
+    QObject,
+    QTimer,
+)
 
 from .i18n import tr
 
@@ -176,6 +189,214 @@ class SolverRunner(QObject):
                     import traceback
 
                     traceback.print_stack()
+
+
+class FindReplaceBar(QFrame):
+    """VS Code 风格的嵌入式查找/替换栏。"""
+
+    searchChanged = Signal(str, bool)
+    nextRequested = Signal()
+    previousRequested = Signal()
+    replaceRequested = Signal(str)
+    replaceAllRequested = Signal(str)
+    closeRequested = Signal()
+    sizeChanged = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("findReplaceBar")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFixedWidth(420)
+        self.setStyleSheet("""
+            QFrame#findReplaceBar {
+                background-color: #fbfbfb;
+                border: 1px solid #b8b8b8;
+                border-radius: 4px;
+            }
+            QFrame#findReplaceBar QLineEdit {
+                background-color: white;
+                color: black;
+                border: 1px solid #c0c0c0;
+                border-radius: 2px;
+                padding: 2px 4px;
+                selection-background-color: #cce5ff;
+                selection-color: black;
+            }
+            QFrame#findReplaceBar QPushButton {
+                background-color: transparent;
+                color: #1f1f1f;
+                border: 1px solid transparent;
+                border-radius: 3px;
+                padding: 2px 4px;
+            }
+            QFrame#findReplaceBar QPushButton:hover {
+                background-color: #e6e6e6;
+            }
+            QFrame#findReplaceBar QPushButton:checked {
+                background-color: #cfe6ff;
+                border-color: #7fb6ef;
+            }
+            QFrame#findReplaceBar QPushButton:disabled {
+                color: #a0a0a0;
+            }
+            QFrame#findReplaceBar QLabel {
+                color: #555555;
+            }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
+
+        # === 查找行 ===
+        find_row = QHBoxLayout()
+        find_row.setSpacing(3)
+
+        self.toggle_replace_btn = QPushButton("▸")
+        self.toggle_replace_btn.setCheckable(True)
+        self.toggle_replace_btn.setFixedWidth(24)
+        self.toggle_replace_btn.setToolTip(tr("build.find.toggle_replace_tooltip"))
+        find_row.addWidget(self.toggle_replace_btn)
+
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText(tr("build.find.placeholder"))
+        self.find_edit.setClearButtonEnabled(True)
+        find_row.addWidget(self.find_edit, 1)
+
+        self.count_label = QLabel("")
+        self.count_label.setMinimumWidth(56)
+        self.count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        find_row.addWidget(self.count_label)
+
+        self.case_btn = QPushButton(tr("build.find.case_sensitive"))
+        self.case_btn.setCheckable(True)
+        self.case_btn.setFixedWidth(32)
+        self.case_btn.setToolTip(tr("build.find.case_sensitive_tooltip"))
+        find_row.addWidget(self.case_btn)
+
+        self.prev_btn = QPushButton("↑")
+        self.prev_btn.setFixedWidth(26)
+        self.prev_btn.setToolTip(tr("build.find.prev_tooltip"))
+        find_row.addWidget(self.prev_btn)
+
+        self.next_btn = QPushButton("↓")
+        self.next_btn.setFixedWidth(26)
+        self.next_btn.setToolTip(tr("build.find.next_tooltip"))
+        find_row.addWidget(self.next_btn)
+
+        self.close_btn = QPushButton("×")
+        self.close_btn.setFixedWidth(26)
+        self.close_btn.setToolTip(tr("build.find.close_tooltip"))
+        find_row.addWidget(self.close_btn)
+
+        # === 替换行 ===
+        self.replace_row = QWidget(self)
+        replace_layout = QHBoxLayout(self.replace_row)
+        replace_layout.setContentsMargins(0, 0, 0, 0)
+        replace_layout.setSpacing(3)
+
+        spacer = QWidget(self.replace_row)
+        spacer.setFixedWidth(24)
+        replace_layout.addWidget(spacer)
+
+        self.replace_edit = QLineEdit()
+        self.replace_edit.setPlaceholderText(tr("build.find.replace.placeholder"))
+        replace_layout.addWidget(self.replace_edit, 1)
+
+        self.replace_btn = QPushButton(tr("build.find.replace_one"))
+        self.replace_btn.setToolTip(tr("build.find.replace_one_tooltip"))
+        replace_layout.addWidget(self.replace_btn)
+
+        self.replace_all_btn = QPushButton(tr("build.find.replace_all"))
+        self.replace_all_btn.setToolTip(tr("build.find.replace_all_tooltip"))
+        replace_layout.addWidget(self.replace_all_btn)
+
+        layout.addLayout(find_row)
+        layout.addWidget(self.replace_row)
+        self.replace_row.hide()
+
+        # === 信号连接 ===
+        self.find_edit.textChanged.connect(self._emit_search_changed)
+        self.case_btn.toggled.connect(self._emit_search_changed)
+        self.next_btn.clicked.connect(self.nextRequested.emit)
+        self.prev_btn.clicked.connect(self.previousRequested.emit)
+        self.close_btn.clicked.connect(self.closeRequested.emit)
+        self.toggle_replace_btn.toggled.connect(self._on_toggle_replace)
+        self.replace_btn.clicked.connect(
+            lambda: self.replaceRequested.emit(self.replace_edit.text())
+        )
+        self.replace_all_btn.clicked.connect(
+            lambda: self.replaceAllRequested.emit(self.replace_edit.text())
+        )
+        self.find_edit.installEventFilter(self)
+        self.replace_edit.installEventFilter(self)
+
+    def _emit_search_changed(self, *_args: Any) -> None:
+        self.searchChanged.emit(self.find_edit.text(), self.case_btn.isChecked())
+
+    def _on_toggle_replace(self, checked: bool) -> None:
+        self.toggle_replace_btn.setText("▾" if checked else "▸")
+        self.replace_row.setVisible(checked)
+        self.adjustSize()
+        self.sizeChanged.emit()
+
+    def query_text(self) -> str:
+        return self.find_edit.text()
+
+    def case_sensitive(self) -> bool:
+        return self.case_btn.isChecked()
+
+    def show_bar(self, show_replace: bool = False, initial_text: str = "") -> None:
+        self.toggle_replace_btn.blockSignals(True)
+        self.toggle_replace_btn.setChecked(show_replace)
+        self.toggle_replace_btn.blockSignals(False)
+        self.toggle_replace_btn.setText("▾" if show_replace else "▸")
+        self.replace_row.setVisible(show_replace)
+        if initial_text:
+            self.find_edit.blockSignals(True)
+            self.find_edit.setText(initial_text)
+            self.find_edit.blockSignals(False)
+        self.show()
+        self.raise_()
+        self.adjustSize()
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
+
+    def set_match_info(self, current: int, total: int, has_query: bool) -> None:
+        if not has_query:
+            self.count_label.setText("")
+            self.count_label.setStyleSheet("color: #555555;")
+        elif total == 0:
+            self.count_label.setText(tr("build.find.no_results"))
+            self.count_label.setStyleSheet("color: #c62828;")
+        else:
+            self.count_label.setText(f"{current + 1}/{total}")
+            self.count_label.setStyleSheet("color: #555555;")
+
+    def set_read_only(self, read_only: bool) -> None:
+        editable = not read_only
+        self.toggle_replace_btn.setEnabled(editable)
+        self.replace_edit.setEnabled(editable)
+        self.replace_btn.setEnabled(editable)
+        self.replace_all_btn.setEnabled(editable)
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key == Qt.Key.Key_Escape:
+                self.closeRequested.emit()
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if obj is self.find_edit:
+                    if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                        self.previousRequested.emit()
+                    else:
+                        self.nextRequested.emit()
+                    return True
+                if obj is self.replace_edit:
+                    self.replaceRequested.emit(self.replace_edit.text())
+                    return True
+        return super().eventFilter(obj, event)
 
 
 class LineNumberArea(QFrame):
@@ -651,12 +872,36 @@ class BuildSimulationWidget(QWidget):
     requestCancelSolver = Signal()  # 请求在线程中取消 solver
 
     class CodeEditor(QPlainTextEdit):
+        MAX_SEARCH_MATCHES = 20000
+
         def __init__(self, parent: QWidget | None = None) -> None:
             super().__init__(parent)
             self.line_number_area = LineNumberArea(self)
             self.blockCountChanged.connect(self.update_line_number_area_width)
             self.updateRequest.connect(self.update_line_number_area)
             self.cursorPositionChanged.connect(self.highlight_current_line)
+
+            # 查找/替换状态
+            self._search_query = ""
+            self._search_case_sensitive = False
+            self._matches: list[tuple[int, int]] = []
+            self._current_match = -1
+            self._match_selections: list[QTextEdit.ExtraSelection] = []
+            self._line_selection: QTextEdit.ExtraSelection | None = None
+            self._suspend_search_updates = False
+
+            # 浮动查找/替换栏（VS Code 风格，置于编辑区右上角）
+            self._find_bar = FindReplaceBar(self)
+            self._find_bar.hide()
+            self._find_bar.searchChanged.connect(self._on_search_changed)
+            self._find_bar.nextRequested.connect(self.find_next)
+            self._find_bar.previousRequested.connect(self.find_previous)
+            self._find_bar.replaceRequested.connect(self.replace_current)
+            self._find_bar.replaceAllRequested.connect(self.replace_all)
+            self._find_bar.closeRequested.connect(self.close_find_bar)
+            self._find_bar.sizeChanged.connect(self._position_find_bar)
+            self.document().contentsChanged.connect(self._on_document_contents_changed)
+
             self.update_line_number_area_width()
             self.highlight_current_line()
 
@@ -688,6 +933,23 @@ class BuildSimulationWidget(QWidget):
             self.line_number_area.setGeometry(
                 QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height())
             )
+            self._position_find_bar()
+
+        # Rewrite copy-paste behavior
+        def insertFromMimeData(self, source: QMimeData) -> None:
+            text = source.text()
+            if text is None:
+                return
+
+            pattern = re.compile(r'^>\s*?\[.*?\]\s.*?',re.MULTILINE)
+            text = pattern.sub( '', text)
+
+            if not text:
+                return
+
+            self.insertPlainText(text)
+            # return super().insertFromMimeData(source)
+            return
 
         def line_number_area_paint_event(self, event: Any) -> None:
             painter = QPainter(self.line_number_area)
@@ -719,8 +981,10 @@ class BuildSimulationWidget(QWidget):
                 bottom = top + self.blockBoundingRect(block).height()
                 block_number += 1
 
+        # ==================== 当前行高亮 & 查找高亮 ====================
+
         def highlight_current_line(self) -> None:
-            extra_selections: list[QTextEdit.ExtraSelection] = []
+            self._line_selection = None
             if not self.isReadOnly():
                 selection = QTextEdit.ExtraSelection()
                 line_color = QColor("#ffffcc")  # 淡黄色高亮当前行
@@ -731,8 +995,247 @@ class BuildSimulationWidget(QWidget):
                 cursor = self.textCursor()
                 cursor.clearSelection()
                 setattr(selection, "cursor", cursor)
-                extra_selections.append(selection)
+                self._line_selection = selection
+            self._apply_extra_selections()
+
+        def _apply_extra_selections(self) -> None:
+            extra_selections: list[QTextEdit.ExtraSelection] = []
+            if self._line_selection is not None:
+                extra_selections.append(self._line_selection)
+            extra_selections.extend(self._match_selections)
             self.setExtraSelections(extra_selections)
+
+        def _make_match_selection(
+            self, start: int, end: int, color: str
+        ) -> QTextEdit.ExtraSelection:
+            selection = QTextEdit.ExtraSelection()
+            fmt = QTextCharFormat()
+            fmt.setBackground(QColor(color))
+            fmt.setForeground(QColor("#000000"))
+            setattr(selection, "format", fmt)
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            setattr(selection, "cursor", cursor)
+            return selection
+
+        # ==================== 查找 / 替换 ====================
+
+        def keyPressEvent(self, event: Any) -> None:
+            modifiers = event.modifiers()
+            key = event.key()
+            has_ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+            if has_ctrl and key == Qt.Key.Key_F:
+                self.open_find_bar(show_replace=False)
+                event.accept()
+                return
+            if has_ctrl and key == Qt.Key.Key_H:
+                self.open_find_bar(show_replace=True)
+                event.accept()
+                return
+            if key == Qt.Key.Key_F3 and self._find_bar.isVisible():
+                if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                    self.find_previous()
+                else:
+                    self.find_next()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Escape and self._find_bar.isVisible():
+                self.close_find_bar()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+
+        def open_find_bar(self, show_replace: bool = False) -> None:
+            initial_text = ""
+            selected = self.textCursor().selectedText()
+            if selected and "\u2029" not in selected:
+                initial_text = selected
+            self._find_bar.set_read_only(self.isReadOnly())
+            self._find_bar.show_bar(show_replace=show_replace, initial_text=initial_text)
+            self._position_find_bar()
+            self._on_search_changed(
+                self._find_bar.query_text(), self._find_bar.case_sensitive()
+            )
+
+        def close_find_bar(self) -> None:
+            self._find_bar.hide()
+            self._search_query = ""
+            self._matches = []
+            self._current_match = -1
+            self._match_selections = []
+            self._apply_extra_selections()
+            self.setFocus()
+
+        def _position_find_bar(self) -> None:
+            if not self._find_bar.isVisible():
+                return
+            self._find_bar.adjustSize()
+            margin = 10
+            x = self.width() - self._find_bar.width() - margin
+            x = max(self.line_number_area_width() + 4, x)
+            self._find_bar.move(x, 8)
+
+        def _on_search_changed(self, text: str, case_sensitive: bool) -> None:
+            self._search_query = text
+            self._search_case_sensitive = case_sensitive
+            self._recompute_matches(select_current=True)
+
+        def _on_document_contents_changed(self) -> None:
+            if self._suspend_search_updates:
+                return
+            if self._find_bar.isVisible() and self._search_query:
+                self._current_match = -1
+                self._recompute_matches(select_current=False)
+
+        def _collect_matches(self, query: str) -> list[tuple[int, int]]:
+            matches: list[tuple[int, int]] = []
+            if not query:
+                return matches
+            flags = QTextDocument.FindFlag(0)
+            if self._search_case_sensitive:
+                flags |= QTextDocument.FindFlag.FindCaseSensitively
+            document = self.document()
+            cursor = QTextCursor(document)
+            cursor.movePosition(QTextCursor.MoveOperation.Start)
+            while len(matches) < self.MAX_SEARCH_MATCHES:
+                found = document.find(query, cursor, flags)
+                if found.isNull():
+                    break
+                start = found.selectionStart()
+                end = found.selectionEnd()
+                if end <= start:
+                    break
+                matches.append((start, end))
+                cursor.setPosition(end)
+            return matches
+
+        def _match_index_at_or_after(self, position: int) -> int:
+            for index, (start, _end) in enumerate(self._matches):
+                if start >= position:
+                    return index
+            return 0 if self._matches else -1
+
+        def _recompute_matches(self, select_current: bool) -> None:
+            self._matches = self._collect_matches(self._search_query)
+            if not self._matches:
+                self._current_match = -1
+            elif not (0 <= self._current_match < len(self._matches)):
+                self._current_match = self._match_index_at_or_after(
+                    self.textCursor().selectionStart()
+                )
+            self._refresh_match_highlights()
+            self._update_match_label()
+            if select_current and 0 <= self._current_match < len(self._matches):
+                self._select_match(self._current_match)
+
+        def _update_match_label(self) -> None:
+            self._find_bar.set_match_info(
+                self._current_match,
+                len(self._matches),
+                has_query=bool(self._search_query),
+            )
+
+        def _refresh_match_highlights(self) -> None:
+            self._match_selections = []
+            if self._matches and self._search_query:
+                for index, (start, end) in enumerate(self._matches):
+                    color = "#ffb74d" if index == self._current_match else "#ffe082"
+                    self._match_selections.append(
+                        self._make_match_selection(start, end, color)
+                    )
+            self._apply_extra_selections()
+
+        def _select_match(self, index: int) -> None:
+            if not (0 <= index < len(self._matches)):
+                return
+            start, end = self._matches[index]
+            cursor = self.textCursor()
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(cursor)
+            self.ensureCursorVisible()
+
+        def _goto_match(self, index: int) -> None:
+            if not self._matches:
+                return
+            self._current_match = index % len(self._matches)
+            self._refresh_match_highlights()
+            self._update_match_label()
+            self._select_match(self._current_match)
+
+        def find_next(self) -> None:
+            if not self._search_query:
+                return
+            if not self._matches:
+                self._recompute_matches(select_current=False)
+            if not self._matches:
+                return
+            if self._current_match < 0:
+                self._goto_match(
+                    self._match_index_at_or_after(self.textCursor().selectionStart())
+                )
+            else:
+                self._goto_match(self._current_match + 1)
+
+        def find_previous(self) -> None:
+            if not self._search_query:
+                return
+            if not self._matches:
+                self._recompute_matches(select_current=False)
+            if not self._matches:
+                return
+            if self._current_match < 0:
+                self._goto_match(
+                    self._match_index_at_or_after(self.textCursor().selectionStart())
+                )
+            else:
+                self._goto_match(self._current_match - 1)
+
+        def replace_current(self, replacement: str) -> None:
+            if self.isReadOnly() or not self._matches:
+                return
+            if not (0 <= self._current_match < len(self._matches)):
+                self._current_match = self._match_index_at_or_after(
+                    self.textCursor().selectionStart()
+                )
+            if not (0 <= self._current_match < len(self._matches)):
+                return
+            start, end = self._matches[self._current_match]
+            next_position = start + len(replacement)
+            self._suspend_search_updates = True
+            try:
+                cursor = QTextCursor(self.document())
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                cursor.insertText(replacement)
+            finally:
+                self._suspend_search_updates = False
+            self._matches = self._collect_matches(self._search_query)
+            self._current_match = self._match_index_at_or_after(next_position)
+            self._refresh_match_highlights()
+            self._update_match_label()
+            if self._matches:
+                self._select_match(self._current_match)
+
+        def replace_all(self, replacement: str) -> int:
+            if self.isReadOnly() or not self._matches:
+                return 0
+            count = len(self._matches)
+            self._suspend_search_updates = True
+            try:
+                cursor = QTextCursor(self.document())
+                cursor.beginEditBlock()
+                for start, end in reversed(self._matches):
+                    cursor.setPosition(start)
+                    cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                    cursor.insertText(replacement)
+                cursor.endEditBlock()
+            finally:
+                self._suspend_search_updates = False
+            self._current_match = -1
+            self._recompute_matches(select_current=False)
+            return count
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1128,6 +1631,7 @@ class BuildSimulationWidget(QWidget):
         """根据当前显示状态统一刷新编辑器的可编辑性与相关按钮状态。"""
         is_report_mode = bool(self.is_showing_report)
         self.text_edit.setReadOnly(is_report_mode)
+        self.text_edit._find_bar.set_read_only(is_report_mode)
         self._apply_editor_font_scale()
         self._update_editor_actions()
 
@@ -1552,6 +2056,9 @@ class BuildSimulationWidget(QWidget):
                 cut_action = None
             paste_action = menu.addAction(tr("build.menu.paste"))
             menu.addSeparator()
+            find_action = menu.addAction(tr("build.menu.find"))
+            replace_action = menu.addAction(tr("build.menu.replace"))
+            menu.addSeparator()
             custom_def_action = menu.addAction(tr("build.menu.custom_definitions"))
             input_helper_action = menu.addAction(tr("build.menu.input_helper"))
             if has_selection:
@@ -1582,19 +2089,30 @@ class BuildSimulationWidget(QWidget):
                 self.text_edit.cut()
             elif action == paste_action:
                 self.text_edit.paste()
+            elif action == find_action:
+                self.text_edit.open_find_bar(show_replace=False)
+            elif action == replace_action:
+                self.text_edit.open_find_bar(show_replace=True)
             elif action == input_helper_action and has_selection:
                 self._launch_input_helper(cursor.selectedText())
         else:
             if has_selection:
                 copy_action = menu.addAction(tr("common.copy"))
-                action = menu.exec(self.text_edit.mapToGlobal(pos))
-                if action == copy_action:
-                    self.text_edit.copy()
             else:
                 menu.addAction(tr("common.no_selection")).setEnabled(False)
+                copy_action = None
+            find_action = menu.addAction(tr("build.menu.find"))
+            replace_action = menu.addAction(tr("build.menu.replace"))
+            menu.addSeparator()
             read_write_action = menu.addAction(tr("build.menu.edit_infile"))
             action = menu.exec(self.text_edit.mapToGlobal(pos))
-            if action == read_write_action:
+            if action == copy_action and has_selection:
+                self.text_edit.copy()
+            elif action == find_action:
+                self.text_edit.open_find_bar(show_replace=False)
+            elif action == replace_action:
+                self.text_edit.open_find_bar(show_replace=True)
+            elif action == read_write_action:
                 self._switch_to_input_report_if_needed()
 
     def _refresh_parsed_definitions(self) -> None:
