@@ -211,6 +211,8 @@ STRINGS: dict[str, str] = {
     "build.find.no_results": "无结果",
     "build.menu.find": "查找 (Ctrl+F)",
     "build.menu.replace": "替换 (Ctrl+H)",
+    "build.menu.copy_to_editor": "复制到编辑窗口 (Ctrl+G)",
+    "build.status.copied_to_editor": "已复制到编辑窗口。",
     "browser.invalid_path.title": "路径无效",
     "browser.invalid_path.body": "路径不存在：\n{path}",
     "browser.invalid_path.input": "请输入有效的文件夹路径。",

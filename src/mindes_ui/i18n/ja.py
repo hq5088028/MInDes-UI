@@ -221,6 +221,8 @@ STRINGS: dict[str, str] = {'app.title': 'MInDes - マイクロ構造インテリ
  'build.find.no_results': '一致なし',
  'build.menu.find': '検索 (Ctrl+F)',
  'build.menu.replace': '置換 (Ctrl+H)',
+ 'build.menu.copy_to_editor': '編集ウィンドウにコピー (Ctrl+G)',
+ 'build.status.copied_to_editor': '編集ウィンドウにコピーしました。',
  'browser.invalid_path.title': '無効なパス',
  'browser.invalid_path.body': 'パスが存在しません:\n{path}',
  'browser.invalid_path.input': '有効なフォルダパスを入力してください。',

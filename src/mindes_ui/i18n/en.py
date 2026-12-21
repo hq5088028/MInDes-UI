@@ -217,6 +217,8 @@ STRINGS: dict[str, str] = {
     "build.find.no_results": "No results",
     "build.menu.find": "Find (Ctrl+F)",
     "build.menu.replace": "Replace (Ctrl+H)",
+    "build.menu.copy_to_editor": "Copy to Edit Window (Ctrl+G)",
+    "build.status.copied_to_editor": "Copied to edit window.",
     # File browser
     "browser.invalid_path.title": "Invalid path",
     "browser.invalid_path.body": "Path does not exist:\n{path}",

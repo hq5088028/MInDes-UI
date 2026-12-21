@@ -224,6 +224,8 @@ STRINGS: dict[str, str] = {'app.title': 'MInDes – Intelligentes Mikrostrukturd
  'build.find.no_results': 'Keine Ergebnisse',
  'build.menu.find': 'Finden (Ctrl+F)',
  'build.menu.replace': 'Ersetzen (Ctrl+H)',
+ 'build.menu.copy_to_editor': 'In Bearbeitungsfenster kopieren (Ctrl+G)',
+ 'build.status.copied_to_editor': 'In das Bearbeitungsfenster kopiert.',
  'browser.invalid_path.title': 'Ungültiger Pfad',
  'browser.invalid_path.body': 'Pfad existiert nicht:\n{path}',
  'browser.invalid_path.input': 'Bitte geben Sie einen gültigen Ordnerpfad ein.',

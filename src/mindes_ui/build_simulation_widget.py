@@ -60,6 +60,8 @@ EDITOR_BACKGROUND = "#f0f0f0"
 PROGRESS_COLUMN_CANDIDATES = ["progress"]
 SIM_STEP_COLUMN_CANDIDATES = ["sim_step", "istep"]
 PROGRESS_POLL_INTERVAL_MS = 500
+# 复制 Debug/复制粘贴时去除行首的 `> [TAG] ` 标记
+DEBUG_COPY_PREFIX_PATTERN = re.compile(r"^>\s*?\[.*?\]\s.*?", re.MULTILINE)
 
 
 def get_solver_dir() -> Path:
@@ -873,6 +875,7 @@ class BuildSimulationWidget(QWidget):
 
     class CodeEditor(QPlainTextEdit):
         MAX_SEARCH_MATCHES = 20000
+        copySelectionToEditorRequested = Signal()
 
         def __init__(self, parent: QWidget | None = None) -> None:
             super().__init__(parent)
@@ -941,8 +944,7 @@ class BuildSimulationWidget(QWidget):
             if text is None:
                 return
 
-            pattern = re.compile(r'^>\s*?\[.*?\]\s.*?',re.MULTILINE)
-            text = pattern.sub( '', text)
+            text = DEBUG_COPY_PREFIX_PATTERN.sub("", text)
 
             if not text:
                 return
@@ -1031,6 +1033,10 @@ class BuildSimulationWidget(QWidget):
                 return
             if has_ctrl and key == Qt.Key.Key_H:
                 self.open_find_bar(show_replace=True)
+                event.accept()
+                return
+            if has_ctrl and key == Qt.Key.Key_G and self.isReadOnly():
+                self.copySelectionToEditorRequested.emit()
                 event.accept()
                 return
             if key == Qt.Key.Key_F3 and self._find_bar.isVisible():
@@ -1481,6 +1487,9 @@ class BuildSimulationWidget(QWidget):
 
         self.text_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.text_edit.customContextMenuRequested.connect(self.show_context_menu)
+        self.text_edit.copySelectionToEditorRequested.connect(
+            self._append_debug_selection_to_edit
+        )
         layout.addWidget(self.text_edit)
 
         # === 第三部分：状态提示栏 + 内嵌进度条 ===
@@ -2098,9 +2107,11 @@ class BuildSimulationWidget(QWidget):
         else:
             if has_selection:
                 copy_action = menu.addAction(tr("common.copy"))
+                copy_to_edit_action = menu.addAction(tr("build.menu.copy_to_editor"))
             else:
                 menu.addAction(tr("common.no_selection")).setEnabled(False)
                 copy_action = None
+                copy_to_edit_action = None
             find_action = menu.addAction(tr("build.menu.find"))
             replace_action = menu.addAction(tr("build.menu.replace"))
             menu.addSeparator()
@@ -2108,6 +2119,8 @@ class BuildSimulationWidget(QWidget):
             action = menu.exec(self.text_edit.mapToGlobal(pos))
             if action == copy_action and has_selection:
                 self.text_edit.copy()
+            elif action == copy_to_edit_action and has_selection:
+                self._append_debug_selection_to_edit()
             elif action == find_action:
                 self.text_edit.open_find_bar(show_replace=False)
             elif action == replace_action:
@@ -2174,6 +2187,38 @@ class BuildSimulationWidget(QWidget):
         cursor = self.text_edit.textCursor()
         cursor.insertText(new_text)
         self.text_edit.setTextCursor(cursor)
+
+    def _append_debug_selection_to_edit(self) -> None:
+        """将 Debug 窗口选中内容去前导标记后追加到 Edit 窗口末尾并切换。"""
+        if not self.is_showing_report:
+            return
+        selected_text = self.text_edit.textCursor().selectedText()
+        if not selected_text.strip():
+            return
+        text = selected_text.replace("\u2029", "\n")
+        text = DEBUG_COPY_PREFIX_PATTERN.sub("", text).strip("\n")
+        if not text.strip():
+            return
+
+        self.show_mindes_file()
+        if self.is_showing_report:
+            return  # 切换失败
+        # 取消切换到 Edit 时的旧滚动位置恢复，确保能看到末尾追加的内容
+        self._scroll_restore_generation += 1
+        self._pending_scroll_restore_view = None
+
+        editor = self.text_edit
+        current_content = editor.toPlainText()
+        separator = "\n" if current_content and not current_content.endswith("\n") else ""
+        cursor = editor.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(separator + text)
+        editor.setTextCursor(cursor)
+        editor.document().setModified(True)
+        editor.ensureCursorVisible()
+        editor.setFocus()
+        self._update_editor_actions()
+        self.update_status(tr("build.status.copied_to_editor"), success=True)
 
     def show_mindes_file(self) -> None:
         """切换回 .mindes 文件显示"""

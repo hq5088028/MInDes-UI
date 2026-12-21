@@ -224,6 +224,8 @@ STRINGS: dict[str, str] = {'app.title': 'MInDes - Интеллектуально
  'build.find.no_results': 'Нет результатов',
  'build.menu.find': 'Найти (Ctrl+F)',
  'build.menu.replace': 'Заменить (Ctrl+H)',
+ 'build.menu.copy_to_editor': 'Копировать в окно редактирования (Ctrl+G)',
+ 'build.status.copied_to_editor': 'Скопировано в окно редактирования.',
  'browser.invalid_path.title': 'Недопустимый путь',
  'browser.invalid_path.body': 'Путь не существует:\n{path}',
  'browser.invalid_path.input': 'Пожалуйста, введите корректный путь к папке.',

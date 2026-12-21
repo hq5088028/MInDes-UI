@@ -224,6 +224,8 @@ STRINGS: dict[str, str] = {'app.title': 'MInDes - Diseño Inteligente de Microes
  'build.find.no_results': 'Sin resultados',
  'build.menu.find': 'Buscar (Ctrl+F)',
  'build.menu.replace': 'Reemplazar (Ctrl+H)',
+ 'build.menu.copy_to_editor': 'Copiar a la ventana de edición (Ctrl+G)',
+ 'build.status.copied_to_editor': 'Copiado a la ventana de edición.',
  'browser.invalid_path.title': 'Ruta no válida',
  'browser.invalid_path.body': 'La ruta no existe:\n{path}',
  'browser.invalid_path.input': 'Introduzca una ruta de carpeta válida.',

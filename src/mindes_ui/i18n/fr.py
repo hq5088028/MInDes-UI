@@ -224,6 +224,8 @@ STRINGS: dict[str, str] = {'app.title': 'MInDes - Conception intelligente de mic
  'build.find.no_results': 'Aucun résultat',
  'build.menu.find': 'Rechercher (Ctrl+F)',
  'build.menu.replace': 'Remplacer (Ctrl+H)',
+ 'build.menu.copy_to_editor': 'Copier vers la fenêtre d’édition (Ctrl+G)',
+ 'build.status.copied_to_editor': 'Copié dans la fenêtre d’édition.',
  'browser.invalid_path.title': 'Chemin invalide',
  'browser.invalid_path.body': "Le chemin n'existe pas\xa0:\n{path}",
  'browser.invalid_path.input': 'Veuillez entrer un chemin de dossier valide.',

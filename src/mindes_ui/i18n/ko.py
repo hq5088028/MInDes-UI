@@ -221,6 +221,8 @@ STRINGS: dict[str, str] = {'app.title': 'MInDes - 미세구조 지능형 설계'
  'build.find.no_results': '결과 없음',
  'build.menu.find': '찾기 (Ctrl+F)',
  'build.menu.replace': '바꾸기 (Ctrl+H)',
+ 'build.menu.copy_to_editor': '편집 창으로 복사 (Ctrl+G)',
+ 'build.status.copied_to_editor': '편집 창에 복사했습니다.',
  'browser.invalid_path.title': '잘못된 경로',
  'browser.invalid_path.body': '경로가 존재하지 않습니다:\n{path}',
  'browser.invalid_path.input': '유효한 폴더 경로를 입력하십시오.',
