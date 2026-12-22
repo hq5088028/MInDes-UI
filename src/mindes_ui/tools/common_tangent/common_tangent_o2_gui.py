@@ -26,7 +26,7 @@ import matplotlib
 
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavToolbar
+from matplotlib.backends.backend_qt import NavigationToolbar2QT as NavToolbar
 from matplotlib.figure import Figure
 
 from ...file_dialogs import DirectoryProvider, get_open_file_name

@@ -174,7 +174,7 @@ class ThermoCsvMappingDialog(QDialog):
     ):
         super().__init__(parent)
         self.frame = frame
-        self.mode = mode
+        self.mode: MappingMode = mode
         self.source_path = Path(source_path) if source_path is not None else None
         self._mapped_result: MappedThermoCsv | None = None
         self.setWindowTitle(tr("thermo_csv.mapping_title", name=source_name))

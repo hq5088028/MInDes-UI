@@ -221,7 +221,10 @@ class FileBrowserWidget(QWidget):
             self.path_line_edit.setText(self.current_path)
 
     def on_item_double_clicked(self, item: QListWidgetItem) -> None:
-        item_type: Any = item.data(Qt.ItemDataRole.UserRole)
+        if item is not None:
+            item_type: Any = item.data(Qt.ItemDataRole.UserRole)
+        else:
+            return
         name = item.text()
 
         if item_type == "parent_dir":

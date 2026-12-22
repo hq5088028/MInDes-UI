@@ -565,7 +565,9 @@ def _load_pvts_dataset(path: str) -> vtk.vtkDataSet | None:
         if piece is None or not isinstance(piece, vtk.vtkStructuredGrid):
             return None
         if declared_extent is not None:
-            actual_extent = tuple(int(value) for value in piece.GetExtent())
+            actual_extent = piece.GetExtent()
+            if len(actual_extent) != 6:
+                return None
             if _extent_dims(actual_extent) != _extent_dims(declared_extent):
                 return None
             # Reposition locally indexed pieces using the descriptor extent.
